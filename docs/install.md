@@ -92,3 +92,13 @@ GUI 스모크는 꼭짓점 편집·썸네일·대표 지정까지 확인하고, 
 `scripts/` 는 같은 환경에서 소규모 데이터로 직접 돌려 확인한다 (`train_round.py --epochs 1`, `relabel_with_model.py --limit 4`).
 `test_maskops.py` 의 내보내기 검사는 `labels_reviewed/` 가 비어 있는 원본 데이터셋을 가정한다 (검수 중인 데이터셋을 주면 편집본 수 검사가 실패한다).
 실데이터 라벨 왕복(폴리곤→마스크→폴리곤) IoU 최소 0.995, 꼭짓점 평균 259 → 75.
+
+## QTSeg (UNet 계열 비교 모델, 2026-10-19)
+
+`qtseg/` 학습 코드는 QTSeg 저장소의 모델 코드를 가져다 쓴다. 저장소 밖에 클론하고 사전학습 인코더를 받는다 (위치를 바꾸면 `QTSEG_SRC` 로 지정).
+의존성(torch·opencv·albumentations)은 `yolo_mask_reviewer` 환경에 이미 있다 (timm·einops 등 QTSeg requirements 는 모델 코드에 필요 없음).
+
+```bash
+git clone --depth 1 https://github.com/tpnam0901/QTSeg.git ~/jhw/third_party/QTSeg      # 2026-10-19 기준 커밋 e585983
+curl -L -o ~/jhw/third_party/QTSeg/src/networks/pretrained/fpn-nano.pth https://github.com/tpnam0901/QTSeg/releases/download/assets/fpn-nano.pth
+```

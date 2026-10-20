@@ -1,0 +1,320 @@
+#!/usr/bin/env python3
+"""결함 패치 고정 검수셋으로 모델들을 같은 잣대로 평가한다 — ultralytics .pt 와 현장 rov 의 ONNX(detection_block 후처리 재현) 모두 (2026-10-19).
+
+  CUDA_DEVICE_ORDER=PCI_BUS_ID python scripts/eval_defects.py TEST_DS  field=segment_model.onnx  y26s=RUNS/defects_y26s/weights/best.pt  qt=qtseg:RUNS/qtseg_896/best.pt ...
+      [--imgsz 448] [--conf 0.3] [--device 0] [--csv OUT.csv] [--limit N]
+
+TEST_DS: make_defect_patches.py 로 만든 패치 데이터셋 (images/ labels/ dataset.yaml). 패치(896)를 imgsz(448)로 축소해 넣는다 — rov 와 같음.
+모델 인자는 `이름=경로`. .onnx 는 onnxruntime(CPU)으로 돌리고 rov detection_block 의 후처리(letterbox 축소·sigmoid 마스크·bbox 안 마스크·
+NMS)를 그대로 따른다. .pt 는 ultralytics predict (yolo26 은 NMS 없는 end-to-end). `qtseg:PATH` 는 QTSeg 분할 결과를 클래스별 연결성분으로
+인스턴스화한다 (score = 성분 평균 확률, 30px 미만 버림) — AP 는 그 score 로 계산.
+
+지표 (클래스별·전체, 마스크 IoU 기준):
+  AP50 / AP50-95   conf 0.001 이상 전부로 계산한 COCO 식 AP (101점 보간). 모델에 없는 클래스는 0.
+  P / R / F1       conf ≥ --conf(기본 0.3 = rov confidence_threshold) 검출을 IoU 0.5 로 매칭한 정밀도·재현율.
+  patch_acc        패치 단위 '결함 있음/없음' 판정 정확도 (conf ≥ --conf 검출이 하나라도 있으면 있음).
+현장 ONNX 의 클래스 id 는 데이터셋 id 와 같은 순서(0 dirt … 4)로 본다 (클래스 수가 적으면 나머지는 없음으로).
+"""
+import argparse
+import csv
+import math
+import os
+import sys
+import time
+
+import cv2
+import numpy as np
+import yaml
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..'))
+from mask_reviewer import dataset as dsmod  # noqa: E402
+from mask_reviewer import maskops  # noqa: E402
+
+
+# ---------------------------------------------------------------- 현장 ONNX (rov detection_block 재현)
+class OnnxDetector:
+    def __init__(self, path, imgsz, conf, nms=0.5, seg_thr=0.5, min_area=30, threads=4):
+        import onnxruntime as ort
+        so = ort.SessionOptions()
+        so.intra_op_num_threads = threads
+        self.sess = ort.InferenceSession(path, so, providers=['CPUExecutionProvider'])
+        self.in_name = self.sess.get_inputs()[0].name
+        outs = {o.name: o.shape for o in self.sess.get_outputs()}
+        self.det_name = next(n for n, s in outs.items() if len(s) == 3 and s[2] > s[1])
+        self.proto_name = next(n for n, s in outs.items() if len(s) == 4 and s[1] == 32)
+        self.imgsz, self.conf, self.nms, self.seg_thr, self.min_area = imgsz, conf, nms, seg_thr, min_area
+        self.nc = outs[self.det_name][1] - 32 - 4
+
+    def __call__(self, gray):
+        """gray 패치 → [(cls, score, mask bool (H,W))] — 패치가 정사각이면 letterbox 는 그냥 축소."""
+        h, w = gray.shape[:2]
+        m = self.imgsz
+        r = min(m / w, m / h)
+        uw, uh = max(1, int(r * w)), max(1, int(r * h))
+        canvas = np.zeros((m, m), np.float32)
+        canvas[:uh, :uw] = cv2.resize(gray, (uw, uh), interpolation=cv2.INTER_LINEAR).astype(np.float32) / 255.0
+        x = np.broadcast_to(canvas[None, None], (1, 3, m, m)).astype(np.float32, copy=True)
+        det, proto = self.sess.run([self.det_name, self.proto_name], {self.in_name: x})
+        det, proto = det[0], proto[0]
+        channels, anchors = det.shape
+        nseg = proto.shape[0]
+        ncls = channels - nseg - 4
+        sx, sy = uw / w, uh / h
+        scores_all = det[4:4 + ncls]
+        cls_ids, scores = scores_all.argmax(0), scores_all.max(0)
+        keep = np.nonzero(scores > self.conf)[0]
+        if keep.size == 0:
+            return []
+        boxes, sc, lb, aid = [], [], [], []
+        for a in keep:
+            cx, cy, bw, bh = det[0, a], det[1, a], det[2, a], det[3, a]
+            x0 = min(max(int(math.floor((cx - bw * 0.5) / sx)), 0), w)
+            y0 = min(max(int(math.floor((cy - bh * 0.5) / sy)), 0), h)
+            x1 = min(max(int(math.ceil((cx + bw * 0.5) / sx)), 0), w)
+            y1 = min(max(int(math.ceil((cy + bh * 0.5) / sy)), 0), h)
+            if x1 <= x0 or y1 <= y0:
+                continue
+            boxes.append([x0, y0, x1 - x0, y1 - y0]); sc.append(float(scores[a])); lb.append(int(cls_ids[a])); aid.append(int(a))
+        if not boxes:
+            return []
+        sel = cv2.dnn.NMSBoxesBatched(boxes, sc, lb, self.conf, self.nms)
+        sel = [int(i) for i in np.array(sel).reshape(-1)]
+        ph, pw = proto.shape[1:]
+        valid_w = min(max(int(round(pw * uw / m)), 1), pw)
+        valid_h = min(max(int(round(ph * uh / m)), 1), ph)
+        psx, psy = valid_w / w, valid_h / h
+        proto2 = proto.reshape(nseg, -1)
+        out = []
+        for j in sel:
+            a = aid[j]
+            logit = (det[4 + ncls:4 + ncls + nseg, a] @ proto2).reshape(ph, pw)
+            sig = 1.0 / (1.0 + np.exp(-logit))
+            bx, by, bw, bh = boxes[j]
+            px0 = min(max(int(math.floor(bx * psx)), 0), valid_w - 1)
+            py0 = min(max(int(math.floor(by * psy)), 0), valid_h - 1)
+            px1 = min(max(int(math.ceil((bx + bw) * psx)), px0 + 1), valid_w)
+            py1 = min(max(int(math.ceil((by + bh) * psy)), py0 + 1), valid_h)
+            prob = cv2.resize(sig[py0:py1, px0:px1], (bw, bh), interpolation=cv2.INTER_LINEAR)
+            roi = prob > self.seg_thr
+            if roi.sum() < self.min_area:
+                continue
+            full = np.zeros((h, w), bool)
+            full[by:by + bh, bx:bx + bw] = roi
+            out.append((lb[j], sc[j], full))
+        return out
+
+
+# ---------------------------------------------------------------- ultralytics .pt
+class PtDetector:
+    def __init__(self, path, imgsz, conf, device):
+        from ultralytics import YOLO
+        self.model = YOLO(path)
+        self.imgsz, self.conf, self.device = imgsz, conf, device
+        self.nc = len(self.model.names)
+
+    def __call__(self, gray):
+        h, w = gray.shape[:2]
+        bgr = cv2.cvtColor(gray, cv2.COLOR_GRAY2BGR)
+        r = self.model.predict(bgr, imgsz=self.imgsz, conf=self.conf, device=self.device, verbose=False, retina_masks=True, max_det=50)[0]
+        out = []
+        if r.masks is None or len(r.boxes) == 0:
+            return out
+        masks = r.masks.data.cpu().numpy() > 0.5
+        for k in range(len(r.boxes)):
+            m = masks[k]
+            if m.shape != (h, w):
+                m = cv2.resize(m.astype(np.uint8), (w, h), interpolation=cv2.INTER_NEAREST).astype(bool)
+            if not m.any():
+                continue
+            out.append((int(r.boxes.cls[k]), float(r.boxes.conf[k]), m))
+        return out
+
+
+# ---------------------------------------------------------------- QTSeg (semantic → 연결성분 인스턴스)
+class QtsegDetector:
+    """qtseg/train_qtseg.py 체크포인트. 클래스 맵의 8-연결 성분이 인스턴스, score = 성분 안 평균 확률. 모델 스펙 `이름=qtseg:PATH`."""
+
+    def __init__(self, path, device, min_area=30):
+        from qtseg.common import load_model, predict_probs, probs_to_instances
+        self.device = f'cuda:{device}' if device != 'cpu' else 'cpu'
+        self.model, names = load_model(path, self.device)
+        self.img_size = self.model.qt_cfg['img_size']
+        self.nc = len(names)
+        self.min_area = min_area
+        self._predict, self._inst = predict_probs, probs_to_instances
+
+    def __call__(self, gray):
+        return self._inst(self._predict(self.model, gray, self.img_size, self.device), self.min_area)
+
+
+# ---------------------------------------------------------------- 평가
+def load_gt(lbl_path, w, h):
+    gt = []
+    if os.path.exists(lbl_path):
+        with open(lbl_path, encoding='utf-8') as f:
+            for line in f:
+                p = maskops.parse_yolo_line(line, w, h)
+                if p:
+                    gt.append((p[0], maskops.polygon_to_mask(p[1], h, w)))
+    return gt
+
+
+def iou_matrix(preds, gts):
+    """preds/gts: 마스크 bool 목록 → (P, G) IoU."""
+    M = np.zeros((len(preds), len(gts)), np.float32)
+    for i, a in enumerate(preds):
+        ya, xa = np.nonzero(a)
+        if ya.size == 0:
+            continue
+        box_a = (xa.min(), ya.min(), xa.max(), ya.max())
+        for j, b in enumerate(gts):
+            yb, xb = np.nonzero(b)
+            if yb.size == 0 or box_a[0] > xb.max() or xb.min() > box_a[2] or box_a[1] > yb.max() or yb.min() > box_a[3]:
+                continue
+            inter = np.logical_and(a, b).sum()
+            if inter:
+                M[i, j] = inter / np.logical_or(a, b).sum()
+    return M
+
+
+def ap_from_matches(scores, tps, n_gt):
+    """COCO 101점 보간 AP. scores/tps: 전체 검출(내림차순 정렬 전), n_gt: 정답 수."""
+    if n_gt == 0:
+        return float('nan')
+    if not scores:
+        return 0.0
+    order = np.argsort(-np.array(scores))
+    tp = np.array(tps, dtype=np.float32)[order]
+    fp = 1 - tp
+    tpc, fpc = np.cumsum(tp), np.cumsum(fp)
+    rec = tpc / n_gt
+    prec = tpc / np.maximum(tpc + fpc, 1e-9)
+    for i in range(len(prec) - 2, -1, -1):
+        prec[i] = max(prec[i], prec[i + 1])
+    rs = np.linspace(0, 1, 101)
+    return float(np.mean([prec[np.searchsorted(rec, r, side='left')] if np.searchsorted(rec, r, side='left') < len(prec) else 0.0 for r in rs]))
+
+
+IOUS = np.round(np.arange(0.5, 0.96, 0.05), 2)
+
+
+def evaluate(name, det, stems, img_dir, lbl_dir, names, conf_op, agnostic=False):
+    nc = len(names)
+    # AP 용: 클래스·IoU 임계마다 (score, tp) 누적
+    recs = {c: {t: ([], []) for t in IOUS} for c in range(nc)}
+    n_gt = {c: 0 for c in range(nc)}
+    # P/R 용 (conf ≥ conf_op, IoU 0.5)
+    tp_op, fp_op, fn_op = {c: 0 for c in range(nc)}, {c: 0 for c in range(nc)}, {c: 0 for c in range(nc)}
+    patch_ok, t_inf = 0, 0.0
+    for k, s in enumerate(stems):
+        gray = cv2.imread(os.path.join(img_dir, s + '.png'), cv2.IMREAD_GRAYSCALE)
+        h, w = gray.shape[:2]
+        gt = load_gt(os.path.join(lbl_dir, s + '.txt'), w, h)
+        t0 = time.time()
+        preds = det(gray)
+        t_inf += time.time() - t0
+        if agnostic:
+            gt = [(0, m) for _, m in gt]
+            preds = [(0, sc, m) for _, sc, m in preds]
+        for c, _ in gt:
+            n_gt[c] += 1
+        has_gt = bool(gt)
+        has_pred = any(p[1] >= conf_op for p in preds)
+        patch_ok += int(has_gt == has_pred)
+        for c in range(nc):
+            pc = sorted([p for p in preds if p[0] == c], key=lambda p: -p[1])
+            gc = [g[1] for g in gt if g[0] == c]
+            M = iou_matrix([p[2] for p in pc], gc) if pc and gc else np.zeros((len(pc), len(gc)), np.float32)
+            for t in IOUS:
+                used = set()
+                for i, p in enumerate(pc):
+                    j = -1
+                    if gc:
+                        cand = [(M[i, jj], jj) for jj in range(len(gc)) if jj not in used and M[i, jj] >= t]
+                        if cand:
+                            j = max(cand)[1]
+                    recs[c][t][0].append(p[1]); recs[c][t][1].append(1 if j >= 0 else 0)
+                    if j >= 0:
+                        used.add(j)
+            # 운영 임계 P/R (IoU 0.5)
+            used = set()
+            for i, p in enumerate(pc):
+                if p[1] < conf_op:
+                    continue
+                cand = [(M[i, jj], jj) for jj in range(len(gc)) if jj not in used and M[i, jj] >= 0.5] if gc else []
+                if cand:
+                    used.add(max(cand)[1]); tp_op[c] += 1
+                else:
+                    fp_op[c] += 1
+            fn_op[c] += len(gc) - len(used)
+        if (k + 1) % 1000 == 0:
+            print(f'  [{name}] {k + 1}/{len(stems)}', flush=True)
+    rows = []
+    for c in range(nc):
+        ap50 = ap_from_matches(*recs[c][0.5], n_gt[c])
+        aps = [ap_from_matches(*recs[c][t], n_gt[c]) for t in IOUS]
+        ap = float(np.nanmean(aps)) if n_gt[c] else float('nan')
+        P = tp_op[c] / max(1, tp_op[c] + fp_op[c])
+        R = tp_op[c] / max(1, tp_op[c] + fn_op[c])
+        F = 2 * P * R / max(1e-9, P + R)
+        rows.append({'model': name, 'class': names[c], 'n_gt': n_gt[c], 'AP50': ap50, 'AP50-95': ap,
+                     'P': P, 'R': R, 'F1': F, 'tp': tp_op[c], 'fp': fp_op[c], 'fn': fn_op[c]})
+    valid = [r for r in rows if r['n_gt']]
+    tp, fp, fn = sum(r['tp'] for r in valid), sum(r['fp'] for r in rows), sum(r['fn'] for r in valid)
+    P = tp / max(1, tp + fp); R = tp / max(1, tp + fn)
+    rows.append({'model': name, 'class': 'ALL', 'n_gt': sum(n_gt.values()),
+                 'AP50': float(np.mean([r['AP50'] for r in valid])), 'AP50-95': float(np.mean([r['AP50-95'] for r in valid])),
+                 'P': P, 'R': R, 'F1': 2 * P * R / max(1e-9, P + R), 'tp': tp, 'fp': fp, 'fn': fn,
+                 'patch_acc': patch_ok / len(stems), 'ms_per_patch': 1000 * t_inf / len(stems)})
+    return rows
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument('test')
+    ap.add_argument('models', nargs='+', help='이름=경로 (.pt 또는 .onnx)')
+    ap.add_argument('--imgsz', type=int, default=448)
+    ap.add_argument('--conf', type=float, default=0.3, help='운영 임계 (P/R/patch_acc)')
+    ap.add_argument('--device', default='0')
+    ap.add_argument('--csv', default=None)
+    ap.add_argument('--limit', type=int, default=0)
+    ap.add_argument('--agnostic', action='store_true', help='클래스를 무시하고 전부 defect 하나로 평가 (1클래스 모델 비교용)')
+    a = ap.parse_args()
+
+    root = os.path.abspath(os.path.expanduser(a.test))
+    names = dsmod.load_names(root)
+    if a.agnostic:
+        names = {0: 'defect'}
+    img_dir, lbl_dir = os.path.join(root, 'images'), os.path.join(root, 'labels')
+    stems = sorted(os.path.splitext(f)[0] for f in os.listdir(img_dir) if f.endswith('.png'))
+    if a.limit:
+        stems = stems[:a.limit]
+    print(f'{root}: {len(stems)} 패치, 클래스 {names}')
+
+    all_rows = []
+    for spec in a.models:
+        name, path = spec.split('=', 1)
+        path = os.path.expanduser(path)
+        if path.startswith('qtseg:'):
+            det = QtsegDetector(os.path.expanduser(path[6:]), a.device)
+        elif path.endswith('.onnx'):
+            det = OnnxDetector(path, a.imgsz, 0.001)
+        else:
+            det = PtDetector(path, a.imgsz, 0.001, a.device)
+        print(f'== {name}: {path} (클래스 {det.nc})', flush=True)
+        rows = evaluate(name, det, stems, img_dir, lbl_dir, names, a.conf, a.agnostic)
+        all_rows.extend(rows)
+        for r in rows:
+            extra = f"  patch_acc {r['patch_acc']:.3f}  {r['ms_per_patch']:.1f} ms" if 'patch_acc' in r else ''
+            print(f"  {r['class']:>11s} n={r['n_gt']:5d}  AP50 {r['AP50']:.3f}  AP50-95 {r['AP50-95']:.3f}  P {r['P']:.3f} R {r['R']:.3f} F1 {r['F1']:.3f}{extra}")
+    if a.csv:
+        fields = ['model', 'class', 'n_gt', 'AP50', 'AP50-95', 'P', 'R', 'F1', 'tp', 'fp', 'fn', 'patch_acc', 'ms_per_patch']
+        with open(a.csv, 'w', newline='', encoding='utf-8') as f:
+            wr = csv.DictWriter(f, fieldnames=fields)
+            wr.writeheader()
+            wr.writerows(all_rows)
+        print('csv:', a.csv)
+
+
+if __name__ == '__main__':
+    main()

@@ -214,8 +214,8 @@ Workspace 라벨링 도구(`Workspace/AI/labeling_tool`)가 만든 결함 데이
 이 툴이 여는 데이터셋(images/ labels/ manifest.csv dataset.yaml)으로 바꾼다. 클래스 이름은 `defect.yaml`(`classes:`)에서 읽고
 (0 dirt, 1 scratch, 2 waterstain, 3 waterflow, 4 blackdot, 5 stain, 6 edgecrack), 같은 클래스라도 떨어진 조각(8-연결)은 각각
 한 인스턴스로 만든다(16px² 미만 조각은 버림). 이미지는 하드링크(`--copy` 면 복사), 원본 폴더는 건드리지 않는다. 마스크가 빈 프레임도
-빈 라벨로 들어간다. 제품코드는 없으므로 제품 필터에는 `(없음)` 하나만 보인다. manifest 에 source(날짜 폴더)·labeler(파일명의 작업자)·
-classes·mask_src 를 남긴다.
+빈 라벨로 들어간다. manifest 에 source(날짜 폴더)·labeler(파일명의 작업자)·classes·mask_src 를 남긴다. 제품코드는 없으므로 변환 직후에는
+제품 필터에 `(없음)` 하나만 보인다 → 아래 `code_by_class.py` 로 클래스별 묶음을 넣는다.
 
 ```bash
 python scripts/import_mask_dataset.py --out ~/jhw/data/SL_defects/relabeling_20251219_20260106 \
@@ -225,6 +225,125 @@ python scripts/import_mask_dataset.py --out ~/jhw/data/SL_defects/relabeling_202
 2026-10-16 `SL_defects/relabeling_20251219_20260106`: 4,274장(빈 마스크 1,416), 인스턴스 4,437. 라벨을 다시 그려 원본 마스크와 비교한 IoU 0.98(최소 0.93).
 검수 PC 로는 `REVIEW_DATA='~/jhw/data/SL_defects' scripts/review_sync.sh push-bundle <데이터셋>` 으로 보낸다 (검수 PC `~/jhw/data/SL_defects/<이름>`,
 dataset.yaml path 자동 갱신). 검수 결과를 가져올 때도 같은 `REVIEW_DATA` 로 `pull-bundle <이름>` 을 쓴다.
+
+### 결함 데이터셋을 클래스별로 모아 보기 (`scripts/code_by_class.py`, 2026-10-19)
+
+제품코드 데이터셋에서 제품 필터로 제품별로 보던 것처럼, 결함 데이터셋은 **manifest.csv 의 `code` 를 프레임의 결함 클래스로 채워** 제품
+필터·정렬·내보내기 그룹을 클래스별 묶음으로 쓴다. 클래스가 하나면 그 이름(`dirt`), 둘 이상이면 id 순으로 `+` 로 잇고(`dirt+waterstain`),
+라벨이 없으면 `no_defect`. review_state.json 에서 검수자가 고친 code 는 건드리지 않는다. 라벨을 고친 뒤 다시 돌리면 묶음이 갱신된다.
+
+```bash
+python scripts/code_by_class.py ~/jhw/data/SL_defects/relabeling_20251219_20260106 [--dry-run]
+```
+
+### 결함 데이터셋 → rov 패치 크기 데이터셋 (`scripts/make_defect_patches.py`, 2026-10-19)
+
+현장 rov 의 결함 검출기(robot_tasker `defect_detector_pipeline`: preprocess → masking → crop → detection → merge)는 전체 프레임이
+아니라 **제품 패턴 마스크 위를 896×896 패치로 잘라** 검출 모델(입력 448×448)에 넣는다. 전체 프레임(2856×2848) 데이터셋을 그 패치 단위로
+다시 만든다 — 로봇 PC `~/rov-deploy/config/tasker/robot_tasker/defect_detector/*.yaml` 과 `rov/src/libs/vision/app/src/block/{masking,crop}_block.cpp`
+를 그대로 옮긴 것이다:
+
+1. masking: 프레임을 544×544 letterbox(우/하단 0 패딩, 1/255)로 마스킹 모델 ONNX 에 넣어 패턴 인스턴스 마스크를 얻는다 (conf 0.25, NMS 0.7,
+   마스크 임계 0.2). 모델은 `~/Workspace/Modules/rov/.../test/defect_detector/resource/model/masking_model.onnx` — 로봇 PC 배포본과 md5 가 같다
+   (`dataset.yaml` 의 `patch.masking_onnx_md5`). CPU onnxruntime 으로 돌아 GPU 가 필요 없다 (4,274장 약 3분).
+2. crop: 인스턴스 bbox ± 30px 를 896 창·stride 448 로 타일링해 창 안 마스크 비율 10% 이상인 위치만 남긴다 (`crop_block.cpp FindCropPositions`
+   과 같은 규칙: 마지막 열·행은 끝에 붙이고, 영역이 창보다 작으면 창 크기로 늘림). 같은 위치는 한 번만.
+3. 라벨 폴리곤은 패치 창으로 잘라 패치 좌표로 다시 쓴다. 마스킹이 아무것도 못 찾은 프레임에 라벨이 있으면 라벨 합집합을 인스턴스로 써서
+   자른다(`mask_src=labels`, `--no-fallback` 으로 끔).
+
+패치 이름은 `<프레임 stem>_x<좌상단 x>_y<좌상단 y>.png` (새 파일, 하드링크 아님). manifest 의 `code` 는 `code_by_class.py` 와 같은 클래스 묶음이라
+제품 필터로 클래스별로 본다. `frames.csv` 에 프레임별 마스킹 인스턴스 수·패치 수·패치에 못 들어간 라벨 인스턴스(`lost`, 패턴 마스크 밖 결함)를
+남긴다. 학습은 이 폴더를 `imgsz=448` 로 쓰면 런타임 입력과 같다.
+
+```bash
+python scripts/make_defect_patches.py ~/jhw/data/SL_defects/relabeling_20251219_20260106 \
+    --out ~/jhw/data/SL_defects/relabeling_20251219_20260106_patch896 [--dry-run] [--limit N]
+```
+
+2026-10-19 `relabeling_20251219_20260106_patch896`: 4,274 프레임 → 27,934 패치(프레임당 6.5, 라벨 있는 패치 10,572, 인스턴스 14,366), 7.5GB.
+마스킹 실패 42장·창 미달 9장은 전부 라벨 없는 프레임이라 패치가 없고, 라벨 인스턴스 4,437 중 7개(scratch 6·dirt 1)가 패턴 마스크 밖이라 빠졌다.
+
+### 고정 검수(테스트)셋 분리 (`scripts/subset_dataset.py`, 2026-10-19)
+
+프레임 stem 목록으로 데이터셋의 부분집합(`--exclude` 면 나머지)을 새 폴더로 만든다. 이미지 하드링크, 라벨·manifest 복사, review_state.json 은
+해당 stem 만. 패치 데이터셋(manifest `frame` 열)에도 같은 **프레임** 목록을 주면 그 프레임의 패치가 모두 따라간다.
+
+```bash
+python scripts/subset_dataset.py DS --stems FRAMES.txt --out OUT             # 목록 프레임만 (고정 검수셋)
+python scripts/subset_dataset.py DS --stems FRAMES.txt --out OUT --exclude   # 목록을 뺀 나머지 (학습셋)
+python scripts/subset_dataset.py DS --stems PATCHES.txt --out OUT --exclude --by-patch   # 패치 데이터셋에서 패치 stem 단위로 (특정 클래스가 든 패치 빼기 등)
+```
+
+`--by-patch` 는 패치 데이터셋에서 목록을 프레임이 아니라 **패치** stem 으로 본다. 2026-10-20 edgecrack 라벨이 든 학습 패치 693장을 뺀
+`SL_defects/train_patch896_20251219_20260106_noec` 를 이렇게 만들었다 (목록 `train_patch896_20251219_20260106_edgecrack_patches.txt`).
+
+2026-10-19 `SL_defects/test_fixed_20251222_20251224`(+`_patch896`): NAS `1_DefectDetection/TestDataset/SEGMENTATION_TEST.zip` 의 프레임 1,746장을
+고정 검수셋으로 삼았다. 그 프레임은 모두 `relabeling_20251219_20260106` 안에 있어 거기서 분리했고(라벨은 같은 RELABELING 마스크, NAS 패치 라벨과 IoU 0.99),
+패치는 rov 방식으로 자른 `relabeling_…_patch896` 에서 같은 프레임만 뽑았다 (NAS zip 의 896 패치는 stride 약 128 의 옛 방식이라 쓰지 않음).
+
+### 전처리(밝기·줄무늬 정규화) 사본 만들기 (`scripts/preprocess_dataset.py`, 2026-10-20)
+
+검수·학습 데이터셋의 이미지에 v3 전처리(국소 z-score + 줄무늬 방향 top-hat/black-hat, 패턴 밖 중립)를 적용한 사본 폴더를 만든다. 라벨·manifest·dataset.yaml 은
+복사하므로 검수 툴에서 그대로 열리고, 고친 라벨 파일은 원본 폴더로 복사해 되돌린다. 이미지는 새 파일(하드링크 아님).
+
+```bash
+python scripts/preprocess_dataset.py DS --out OUT                # 흑백 한 장 (육안 검수용): 128 + 40·z + 60·(top-hat − black-hat)
+python scripts/preprocess_dataset.py DS --out OUT --mode 3ch     # B=top-hat, G=z-score, R=black-hat (학습 입력용)
+```
+
+설계 근거와 수치는 `SL_defects/docs/label_criteria_analysis_20261020.md` §5c. 2026-10-20 `SL_defects/relabeling_20251219_20260106_noec_pp`(프레임)·
+`relabeling_20251219_20260106_patch896_noec_pp`(패치) 를 이렇게 만들었다.
+
+### 모양 기준 4범주 재매핑·범주별 검수 폴더 (`scripts/split_by_category.py`, 2026-10-20)
+
+결함 데이터셋의 7클래스 라벨을 4범주(0 spot = dirt + 작은 blackdot, 1 waterstain, 2 scratch, 3 streak = waterflow + 큰 blackdot; blackdot 은 긴변 `--blackdot-split`
+px 기준, 기본 60)로 다시 매긴 **마스터**를 만들고, 마스터를 `0_no_defect / 1_spot / 2_waterstain / 3_scratch / 4_streak / 5_mixed(둘 이상)` 로 겹치지 않게 나눈다.
+각 폴더는 검수 툴에서 그대로 열린다(이미지 하드링크, 라벨 복사, manifest `code` = 범주 묶음).
+
+```bash
+python scripts/split_by_category.py DS --out MASTER --groups GROUPS            # 재매핑 + 분할
+python scripts/split_by_category.py --merge-back GROUPS --out MASTER           # 그룹에서 고친 labels/·review_state.json 을 마스터로 (바뀐 것만)
+```
+
+2026-10-20 `SL_defects/relabeling_20251219_20260106_patch896_noec_pp_4cat`(마스터)·`…_4cat_groups/` 를 이렇게 만들었다. 구성은 `SL_defects/README.md`.
+
+### 결함 패치 학습·평가 (`scripts/train_defects.py`, `scripts/eval_defects.py`, 2026-10-19)
+
+학습은 rov 입력과 같은 **imgsz 448**(896 패치를 절반으로 축소)로 한다. 증강은 공통 규칙(강건성 증강 + mosaic 0)이고, 결함은 방향이 없으므로
+제품코드 학습과 달리 fliplr·flipud 0.5. 데이터 yaml 은 `SL_defects/defects_patch896.yaml`(train = 검수셋 프레임을 뺀 `train_patch896_…`, val = 고정 검수셋).
+
+```bash
+CUDA_DEVICE_ORDER=PCI_BUS_ID python scripts/train_defects.py ~/jhw/data/SL_defects/defects_patch896.yaml --base yolo26x-seg.pt --name defects_y26x_20261019 --device 0
+```
+
+평가는 `.pt`(ultralytics predict)와 현장 rov 의 `.onnx`(onnxruntime + `detection_block` 후처리 재현: conf 0.3·NMS 0.5·마스크 0.5·최소 30px)를
+**같은 평가기**로 돌린다. 마스크 IoU 기준 클래스별 AP50·AP50-95(conf 0.001 이상, COCO 101점), 운영 임계(conf 0.3, IoU 0.5)의 P/R/F1,
+패치 단위 결함 유무 정확도(patch_acc), 패치당 추론 시간. 모델에 없는 클래스는 AP 0. 모델 인자는 `이름=경로`. 1클래스(defect) 모델과 견줄 때는
+`--agnostic`(정답·검출의 클래스를 전부 하나로) 으로 돌린다.
+
+```bash
+CUDA_DEVICE_ORDER=PCI_BUS_ID python scripts/eval_defects.py ~/jhw/data/SL_defects/test_fixed_20251222_20251224_patch896 \
+    field=~/Workspace/Modules/rov/src/modules/vision/app/test/defect_detector/resource/model/segment_model.onnx \
+    y26s=~/jhw/data/SL_defects/runs/defects_y26s_20261019/weights/best.pt --csv ~/jhw/data/SL_defects/runs/eval_20261019.csv
+```
+
+결과 정리는 `SL_defects/docs/defect_model_comparison_<날짜>.md`.
+
+### UNet 계열 비교 모델: QTSeg (`qtseg/`, 2026-10-19)
+
+YOLO-seg 와 견주기 위한 semantic 분할 모델. 모델 코드는 [QTSeg](https://github.com/tpnam0901/QTSeg)(FPN 인코더 + 쿼리 토큰 디코더,
+토큰↔특징 교차 주의만 있어 896 입력 가능)를 `~/jhw/third_party/QTSeg` 에 클론해 그대로 쓰고(`QTSEG_SRC` 환경변수로 위치 지정, `docs/install.md`),
+학습·데이터·손실·추론은 `qtseg/common.py`·`qtseg/train_qtseg.py` 가 PyTorch 로 따로 구현한다 (QTSeg 의 mlflow·imgaug 학습 코드는 쓰지 않음).
+
+- 데이터: YOLO 학습 yaml 그대로. 라벨 폴리곤을 클래스 맵(배경 0, 클래스 k → k+1)으로 래스터라이즈, 1채널 패치를 3채널·[-1,1] 고정 스케일.
+- 학습: 입력 896(축소 없음), CE + 배치 Dice, AdamW + cosine, bf16, 증강은 반전·90° 회전·작은 affine·밝기/대비·노이즈·블러.
+  매 epoch 고정 검수셋 픽셀 IoU/Dice·패치 결함 유무 정확도를 재고 전경 평균 IoU 최고를 `best.pt` 로 저장 (`results.csv`, `train.log`).
+- 평가: `eval_defects.py` 에 `이름=qtseg:RUNS/<name>/best.pt` 로 넣으면 클래스 맵의 연결성분을 인스턴스(score = 평균 확률, 30px 미만 버림)로 만들어
+  YOLO·현장 ONNX 와 같은 지표로 비교한다. 사전학습 인코더 `fpn-nano.pth`(QTSeg 릴리스) 는 자동으로 읽고 없으면 처음부터 학습.
+
+```bash
+CUDA_DEVICE_ORDER=PCI_BUS_ID python qtseg/train_qtseg.py ~/jhw/data/SL_defects/defects_patch896.yaml --name qtseg_896_20261019 --img 896 --batch 16 --device 0
+```
 
 ### 클래스 = 12자리 제품코드, CAP 제외 (`scripts/convert_dataset_classes.py`, 2026-09-23)
 
