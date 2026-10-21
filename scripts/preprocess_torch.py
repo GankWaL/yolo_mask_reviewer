@@ -11,7 +11,8 @@ numpy 버전과 다른 점 (ONNX/TensorRT 에서 되는 연산만 쓰기 위해)
   - 센서 잡음 σ_n: 고주파 잔차의 MAD(중앙값) 대신 유효 영역 평균 절대편차 × 1.2533
   - m_ref: 유효 영역 국소 평균의 중앙값 대신 평균
   - 25px 원형 열림·닫힘, 41px 원형 opening/closing: 정사각 max-pool
-  - 패턴 가중 w 의 구멍 메우기(101px 닫힘 + 둘러싸인 구멍): 정사각 closing(hole_close px) 만, 그 결과로 w 를 올림 (구멍 메우기는 생략)
+  - 패턴 가중 w 의 구멍 메우기: (w>0.5 를 hole_close px 정사각 닫힘)의 배경을 1/hole_scale 해상도에서 테두리 씨앗으로 max-pool 전파해,
+    닿지 않는 배경 = 둘러싸인 구멍 → w=1 (연결성분 대신). 닫힘 자체로 w 를 올리지는 않는다(numpy 와 같음)
   - 줄무늬 방향 선형 SE: 영상을 줄무늬가 가로가 되게 회전(grid_sample, 양선형)한 뒤 1×line max-pool, 되돌림
 학습 파라미터는 없다(고정 레이어). ONNX opset 17 이상 (GridSample), TensorRT 8.5 이상.
 
@@ -33,14 +34,15 @@ def _gauss1d(sigma):
 
 class FringeNormalize(nn.Module):
     def __init__(self, sigma=25.0, line=61, disk=41, denoise=1.2, valid_mean=12.0, r0=1.5, r1=4.0, outside_floor=6.0, inside_floor=2.0,
-                 hole_close=101, w_sigma=25.0, scale=255.0, out='gray'):
+                 hole_close=101, w_sigma=25.0, hole_scale=8, hole_iters=64, scale=255.0, out='gray'):
         super().__init__()
         assert out in ('gray', 'bgr', 'rgb')
         self.sigma, self.line, self.disk, self.denoise = sigma, int(line), int(disk), denoise
         self.valid_mean, self.r0, self.r1, self.outside_floor, self.inside_floor = valid_mean, r0, r1, outside_floor, inside_floor
-        self.hole_close, self.scale, self.out = int(hole_close), scale, out
-        self.register_buffer('k_sigma', _gauss1d(sigma))
-        self.register_buffer('k_w', _gauss1d(w_sigma))
+        self.hole_close, self.hole_scale, self.hole_iters, self.scale, self.out = int(hole_close), int(hole_scale), int(hole_iters), scale, out
+        self.stat_scale = 4                                           # σ25 통계·w 는 1/4 해상도에서 계산 후 업샘플
+        self.register_buffer('k_sigma', _gauss1d(sigma / self.stat_scale))
+        self.register_buffer('k_w', _gauss1d(w_sigma / self.stat_scale))
         self.register_buffer('k_hp', _gauss1d(1.5))
         self.register_buffer('k_den', _gauss1d(denoise))
         sob = torch.tensor([[-1., 0., 1.], [-2., 0., 2.], [-1., 0., 1.]])
@@ -59,7 +61,12 @@ class FringeNormalize(nn.Module):
 
     @staticmethod
     def _dilate(x, kh, kw):
-        return F.max_pool2d(x, (kh, kw), stride=1, padding=(kh // 2, kw // 2))
+        # 정사각/직사각 SE 의 dilation = 세로 k×1 뒤 가로 1×k (분리형, 결과 동일, 연산 k² → 2k)
+        if kh > 1:
+            x = F.max_pool2d(x, (kh, 1), stride=1, padding=(kh // 2, 0))
+        if kw > 1:
+            x = F.max_pool2d(x, (1, kw), stride=1, padding=(0, kw // 2))
+        return x
 
     @classmethod
     def _erode(cls, x, kh, kw):
@@ -99,8 +106,13 @@ class FringeNormalize(nn.Module):
         if x.shape[1] == 3:
             x = x.mean(dim=1, keepdim=True)
         x = x.float() * (255.0 / self.scale)                        # 0~255 로 맞춤
-        m = self._blur(x, self.k_sigma)
-        v = self._blur((x - m) ** 2, self.k_sigma)
+        ss = self.stat_scale
+        H, W = x.shape[-2:]
+        up = lambda t: F.interpolate(t, size=(H, W), mode='bilinear', align_corners=False)  # noqa: E731
+        xs_ = F.avg_pool2d(x, ss, ss)                                 # 1/4 해상도 통계
+        m_s = self._blur(xs_, self.k_sigma)
+        m = up(m_s)
+        v = up(self._blur(F.avg_pool2d((x - m) ** 2, ss, ss), self.k_sigma))
         valid0 = (m > self.valid_mean).float()
         # 센서 잡음: 고주파 잔차의 유효 영역 평균 절대편차 (MAD 대체), 밝기 비례 바닥
         hp = x - self._blur(x, self.k_hp)
@@ -110,9 +122,21 @@ class FringeNormalize(nn.Module):
         mref = ((m * valid0).sum(dim=(1, 2, 3), keepdim=True) / cnt).clamp_min(1.0)
         sn_loc = sn * torch.sqrt(m.clamp_min(1.0) / mref)
         # 패턴 가중 w: 변조 비율 r0→0, r1→1, 어두운 곳 0; 큰 닫힘으로 둘러싸인 구멍을 패턴으로; σ_w 블러
-        w = ((torch.sqrt(v) / sn_loc - self.r0) / (self.r1 - self.r0)).clamp(0, 1) * ((m - self.valid_mean) / self.valid_mean).clamp(0, 1)
-        w = torch.maximum(w, self._close((w > 0.5).float(), self.hole_close, self.hole_close))
-        w = self._blur(w, self.k_w)
+        w_full = ((torch.sqrt(v) / sn_loc - self.r0) / (self.r1 - self.r0)).clamp(0, 1) * ((m - self.valid_mean) / self.valid_mean).clamp(0, 1)
+        w = F.avg_pool2d(w_full, ss, ss)                                # 1/4 해상도에서 구멍 채우기·블러
+        hc = max(3, (self.hole_close // ss) | 1)
+        # 패턴에 둘러싸인 구멍 = (w>0.5 를 닫은 것)의 배경 중 테두리에서 닿지 않는 곳 (저해상 max-pool 전파)
+        vmc = self._close((w > 0.5).float(), hc, hc)
+        hs = max(1, self.hole_scale // ss)
+        bg = 1.0 - F.max_pool2d(vmc, hs, hs)
+        edge = torch.zeros_like(bg)
+        edge[:, :, 0, :] = 1; edge[:, :, -1, :] = 1; edge[:, :, :, 0] = 1; edge[:, :, :, -1] = 1
+        reach = edge * bg
+        for _ in range(self.hole_iters):
+            reach = F.max_pool2d(reach, 3, 1, 1) * bg
+        hole = F.interpolate((bg - reach).clamp(0, 1), size=w.shape[-2:], mode='nearest') * (1.0 - vmc)
+        w = torch.maximum(w, hole)
+        w = up(self._blur(w, self.k_w))
         floor = self.outside_floor + (self.inside_floor - self.outside_floor) * w
         s = torch.sqrt(v + (floor * sn_loc) ** 2)
         z = ((x - m) / s).clamp(-3, 3)

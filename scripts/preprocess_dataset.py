@@ -43,9 +43,8 @@ def _line_se(length, angle):
     return cv2.dilate(k, np.ones((3, 3), np.uint8))
 
 
-def preprocess_v5(im, sigma=25, line=61, disk=41, denoise=1.2, valid_mean=12.0, r0=1.5, r1=4.0, outside_floor=6.0, inside_floor=2.0,
-                  hole_close=101, w_sigma=25):
-    """8비트 그레이 → (z, top-hat, black-hat, w). z 는 ±3, hat 은 0\~4, w 는 패턴 가중 0\~1."""
+def pattern_weight(im, sigma=25, valid_mean=12.0, r0=1.5, r1=4.0, hole_close=101, w_sigma=25):
+    """8비트 그레이 → (m 국소평균, v 국소분산, sn_loc 센서잡음, w 패턴 가중 0\~1). preprocess_v5 의 앞부분이며 패턴 안/밖 판정에도 쓴다."""
     x = im.astype(np.float32)
     m = cv2.GaussianBlur(x, (0, 0), sigma)
     bright = m > valid_mean
@@ -68,6 +67,14 @@ def preprocess_v5(im, sigma=25, line=61, disk=41, denoise=1.2, valid_mean=12.0, 
         if x0 > 0 and y0 > 0 and x0 + bw < wd and y0 + bh_ < h:
             w[lab == i] = 1
     w = cv2.GaussianBlur(w.astype(np.float32), (0, 0), w_sigma)
+    return m, v, sn_loc, w
+
+
+def preprocess_v5(im, sigma=25, line=61, disk=41, denoise=1.2, valid_mean=12.0, r0=1.5, r1=4.0, outside_floor=6.0, inside_floor=2.0,
+                  hole_close=101, w_sigma=25):
+    """8비트 그레이 → (z, top-hat, black-hat, w). z 는 ±3, hat 은 0\~4, w 는 패턴 가중 0\~1."""
+    x = im.astype(np.float32)
+    m, v, sn_loc, w = pattern_weight(im, sigma, valid_mean, r0, r1, hole_close, w_sigma)
     floor = outside_floor + (inside_floor - outside_floor) * w
     s = np.sqrt(v + (floor * sn_loc) ** 2)
     z = np.clip((x - m) / s, -3, 3)

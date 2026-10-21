@@ -313,6 +313,20 @@ python scripts/split_by_category.py --merge-back GROUPS --out MASTER           #
 
 2026-10-20 `SL_defects/relabeling_20251219_20260106_patch896_noec_pp_4cat`(마스터)·`…_4cat_groups/` 를 이렇게 만들었다. 구성은 `SL_defects/README.md`.
 
+### 결함 라벨 기준표 적용 (`scripts/apply_label_criteria.py`, 2026-10-21)
+
+4범주 마스터(`…_pp_4cat`)에 기준표 `SL_defects/docs/label_criteria_20261021.md` 를 적용해 새 마스터와 확인용 검수 폴더를 만든다. waterstain 은 육안 라벨을 유지하고,
+그 밖은 수치 규칙으로 옮긴다: 길쭉함 ≥ 3 이고 두께 ≤ 18px → scratch, 길쭉함 ≥ 3 이고 두꺼움 → streak, 긴변 > 60px → streak, 나머지 spot. 면적 30px² 미만과 패턴 밖(v5 패턴 가중
+w ≥ 0.1 픽셀이 폴리곤 안에 없음)은 삭제, scratch 조각은 10px 이내면 병합. 두께는 최소 외접 사각형 짧은변과 거리변환 최대 반경×2 중 작은 값(꺾인 가는 선 보호). 개별 지시는
+`--override CSV(patch,from,to,note)`, `to=recheck` 면 라벨을 두고 `4_recheck` 로.
+
+```bash
+python scripts/apply_label_criteria.py MASTER --orig ORIG_PATCH_DS --out MASTER_v2 [--override overrides.csv] [--thick 18 --elong 3 --big 60 --min-area 30 --gap 10 --w-thresh 0.1]
+```
+
+출력: `MASTER_v2/`(images 하드링크, labels/, manifest `changed` 열, `changes.csv`, dataset.yaml `criteria:`)와 `MASTER_v2_review/{1_reassigned,2_merged,3_deleted,4_recheck}`.
+`3_deleted` 의 라벨은 삭제 대상 인스턴스만(옛 범주)이라 검수 툴에서 확정(ok)=삭제 동의, 보류=유지로 본다. 기준 수치를 바꾸면 원래 마스터에 다시 돌린다 (v2 제자리 수정 금지).
+
 ### 전처리를 모델 앞단 레이어로 (`scripts/preprocess_torch.py`, 2026-10-21)
 
 `preprocess_dataset.py` 의 v5 전처리를 고정 torch 레이어 `FringeNormalize` 로 옮긴 것. 학습 파라미터 없음, ONNX opset 17(GridSample)·TensorRT 8.5 이상에서 동작.
@@ -329,6 +343,27 @@ python scripts/preprocess_torch.py --check DS --n 20 --onnx /tmp/fn.onnx   # num
   선형 SE → 회전 후 1×line max-pool. 896 패치 20장 기준 gray 출력 평균 절대차 약 6.8/255, 상관 0.95 (v5, 2026-10-21). 전처리본 PNG 로 학습한 모델에 이 레이어를 붙여 원본 입력으로 쓸 때는 이 차이를 감안해
   (가능하면 레이어를 붙인 채로 학습하거나 미세조정) 한다.
 - ultralytics 처럼 자체 trainer 를 쓰는 경우: 학습은 전처리본 PNG 로 하고, 내보낼 때 `WithPreprocess(yolo_model)` 로 감싸 ONNX 로 내보내면 현장 rov 는 원본 3채널을 그대로 넣으면 된다.
+
+### 결함 후보 모델 정의 — 전처리 층 포함, UNet 은 YOLO 출력 형식 (`scripts/defect_models.py`, 2026-10-21)
+
+학습 비교 대상 3종(yolo26s-seg 448 · yolo26s-seg 896 · DINOv3-ConvNeXt-T UNet 448, survey §6.3b)에 `FringeNormalize`(= `preprocess_dataset.py` v3 전처리) 를 모델 앞단으로 넣는다.
+학습 입력은 **원본 패치**이고 전처리는 모델 안에서 돈다. 내보낸 ONNX 도 원본을 받으므로 rov 는 그대로 쓴다.
+
+```python
+from scripts.defect_models import make_yolo_with_preprocess, DefectUNet
+y = make_yolo_with_preprocess('yolo26s-seg-fn.yaml', size='s', nc=4, pretrained='yolo26s-seg.pt')   # 0번 층 = FringeNormalizeLayer, 뒤 층 from +1, 가중치 한 칸 밀어 이식
+y.train(data=..., imgsz=448 or 896, ...)                                                             # ultralytics 그대로 (.pt 로드 시 defect_models 를 먼저 import)
+m = DefectUNet(nc=4)                 # FringeNormalize → ConvNeXt-T UNet → 로짓 (B, nc+1, H, W), 채널 0 = 배경
+m.export_mode = True                 # → (outputs [B, 4+nc+32, N], proto [B, 32, H/4, W/4]) : YOLO-seg 와 같은 형식
+python scripts/defect_models.py --test                       # 합성 마스크: OpenCV 연결성분과 bbox·클래스 대조 + ONNX/onnxruntime 일치
+python scripts/defect_models.py --export-unet OUT.onnx --weights state.pt --hw 448 --nc 4
+```
+
+- `SemanticToYoloSeg`: 전경(1−배경확률 ≥ 0.5)을 1/2 해상도로 줄여 3×3 max-pool 전파 150회로 성분 id·bbox·점수·클래스별 최대 확률을 모으고(성분 사이에 배경이 있어 섞이지 않음),
+  성분 대표 픽셀을 TopK(300) 로 뽑아 YOLO 검출 행으로 만든다. 마스크 계수는 클래스 원-핫, proto 채널 k = 클래스 k 확률의 로짓 → rov 의 `sigmoid(coeff·proto) > 0.5` 가 곧 클래스 확률 0.5 임계.
+  bbox 오차 ≤ 1px(1/2 해상도), 전파 150회 = 1/2 해상도에서 지름 300px(원본 600px)까지. 더 큰 성분은 쪼개질 수 있으니 896 입력이면 `iters` 를 늘린다.
+- rov `detection.yaml`: `detection_output_name: outputs`, `proto_output_name: proto`, `seg_channels 32`, `seg_h/w = H/4`, 클래스 수 = nc(4범주). 출력 이름은 YOLO 내보내기(output0/output1)와 다르니 yaml 에서 맞춘다.
+- 사전학습 이식: Segment 헤드의 nc 가 다른 텐서만 제외되고 나머지는 모두 옮겨진다(실행 시 개수 출력).
 
 ### 결함 패치 학습·평가 (`scripts/train_defects.py`, `scripts/eval_defects.py`, 2026-10-19)
 
