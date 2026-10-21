@@ -13,7 +13,8 @@ stain·edgecrack 라벨은 버린다 (edgecrack 은 이미 제외본).
                         각각 검수 툴에서 열리는 데이터셋. 고친 라벨은 `--merge-back` 으로 MASTER 에 모은다.
 
 python scripts/split_by_category.py DS --out MASTER --groups GROUPS [--blackdot-split 60]
-python scripts/split_by_category.py --merge-back GROUPS --out MASTER        # 그룹 폴더의 labels/·review_state.json 을 MASTER 로 복사
+python scripts/split_by_category.py --merge-back GROUPS --out MASTER        # 그룹 폴더의 labels_reviewed/·labels_auto/·review_state.json 을 MASTER 로 모음
+                                                                             # (검수 툴은 편집본을 labels/ 가 아니라 labels_reviewed/ 에 쓴다)
 """
 import argparse
 import csv
@@ -143,7 +144,7 @@ def split(a):
             make_dataset(os.path.join(groups, g), img_dir, its, fields, base, {'category_group': g, 'category_master': master, 'category_map': mapping})
     with open(os.path.join(groups, 'README.md'), 'w', encoding='utf-8') as f:
         f.write('# 범주별 검수 폴더\n\n마스터 `%s` 를 서로 겹치지 않게 나눈 것. 각 폴더를 검수 툴로 열어 라벨을 고친 뒤\n\n'
-                '    python scripts/split_by_category.py --merge-back %s --out %s\n\n로 라벨(labels/*.txt)과 review_state.json 을 마스터에 모은다.\n\n'
+                '    python scripts/split_by_category.py --merge-back %s --out %s\n\n로 편집본(labels_reviewed/·labels_auto/)과 review_state.json 을 마스터에 모은다. 검수 PC 에서 했다면 먼저 같은 폴더로 가져온다 (SL_defects/README.md).\n\n'
                 '| 폴더 | 패치 |\n|---|---|\n' % (master, groups, master) + ''.join(f'| {g} | {len(its):,} |\n' for g, its in per_group.items()))
     print(f'MASTER {master}: {len(items)} 장, 버린 라벨 {dropped_total}, blackdot 분류 {changed}')
     for g, its in per_group.items():
@@ -151,28 +152,35 @@ def split(a):
 
 
 def merge_back(a):
+    """그룹 폴더들의 labels_reviewed/·labels_auto/(검수 툴 편집본)와 review_state.json 을 MASTER 에 모은다. 원본 labels/ 는 건드리지 않는다."""
     groups = os.path.abspath(os.path.expanduser(a.merge_back))
     master = os.path.abspath(os.path.expanduser(a.out))
     sp = os.path.join(master, 'review_state.json')
     state = json.load(open(sp, encoding='utf-8')) if os.path.exists(sp) else {}
-    n_lbl = n_changed = 0
+    n = {'labels_reviewed': 0, 'labels_auto': 0, 'state': 0}
     for g in sorted(os.listdir(groups)):
         gd = os.path.join(groups, g)
         if not os.path.isdir(os.path.join(gd, 'labels')):
             continue
-        for fn in os.listdir(os.path.join(gd, 'labels')):
-            src, dst = os.path.join(gd, 'labels', fn), os.path.join(master, 'labels', fn)
-            n_lbl += 1
-            if not os.path.exists(dst) or open(src).read() != open(dst).read():
-                shutil.copy2(src, dst)
-                n_changed += 1
+        for sub in ('labels_reviewed', 'labels_auto'):
+            sd = os.path.join(gd, sub)
+            if not os.path.isdir(sd):
+                continue
+            os.makedirs(os.path.join(master, sub), exist_ok=True)
+            for fn in os.listdir(sd):
+                src, dst = os.path.join(sd, fn), os.path.join(master, sub, fn)
+                if not os.path.exists(dst) or open(src).read() != open(dst).read():
+                    shutil.copy2(src, dst)
+                    n[sub] += 1
         gsp = os.path.join(gd, 'review_state.json')
         if os.path.exists(gsp):
-            state.update(json.load(open(gsp, encoding='utf-8')))
+            gs = json.load(open(gsp, encoding='utf-8'))
+            state.update(gs)
+            n['state'] += len(gs)
     if state:
         with open(sp, 'w', encoding='utf-8') as f:
             json.dump(state, f, ensure_ascii=False, indent=1, sort_keys=True)
-    print(f'merge-back: 라벨 {n_lbl} 확인, {n_changed} 갱신 → {master}')
+    print(f"merge-back → {master}: labels_reviewed {n['labels_reviewed']} 갱신, labels_auto {n['labels_auto']} 갱신, review_state 항목 {n['state']} 병합")
 
 
 def main():

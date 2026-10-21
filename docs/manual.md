@@ -283,7 +283,8 @@ python scripts/subset_dataset.py DS --stems PATCHES.txt --out OUT --exclude --by
 
 ### 전처리(밝기·줄무늬 정규화) 사본 만들기 (`scripts/preprocess_dataset.py`, 2026-10-20)
 
-검수·학습 데이터셋의 이미지에 v3 전처리(국소 z-score + 줄무늬 방향 top-hat/black-hat, 패턴 밖 중립)를 적용한 사본 폴더를 만든다. 라벨·manifest·dataset.yaml 은
+검수·학습 데이터셋의 이미지에 v5 전처리(국소 z-score + 줄무늬 방향 top-hat/black-hat, 패턴 밖은 hat 없이 약한 정규화)를 적용한 사본 폴더를 만든다.
+`--overwrite` 는 기존 출력을 새 파일로 다시 만든다(하드링크로 파생된 폴더는 다시 연결해야 함). 라벨·manifest·dataset.yaml 은
 복사하므로 검수 툴에서 그대로 열리고, 고친 라벨 파일은 원본 폴더로 복사해 되돌린다. 이미지는 새 파일(하드링크 아님).
 
 ```bash
@@ -291,8 +292,13 @@ python scripts/preprocess_dataset.py DS --out OUT                # 흑백 한 �
 python scripts/preprocess_dataset.py DS --out OUT --mode 3ch     # B=top-hat, G=z-score, R=black-hat (학습 입력용)
 ```
 
-설계 근거와 수치는 `SL_defects/docs/label_criteria_analysis_20261020.md` §5c. 2026-10-20 `SL_defects/relabeling_20251219_20260106_noec_pp`(프레임)·
+설계 근거와 수치는 `SL_defects/docs/label_criteria_analysis_20261020.md` §5c(v3). 2026-10-20 `SL_defects/relabeling_20251219_20260106_noec_pp`(프레임)·
 `relabeling_20251219_20260106_patch896_noec_pp`(패치) 를 이렇게 만들었다.
+
+v5(2026-10-21): v3 의 임계값 유효마스크(변조 ≥ 잡음 2.5배) + 볼록 껍질을 없애고, 변조 비율(국소 std / 센서잡음)을 `r0`(1.5)→0, `r1`(4)→1 로 편 **연속 패턴 가중 w** 로
+바꿨다(패턴에 둘러싸인 구멍은 w=1, σ25 블러). 잡음 바닥은 w 로 `outside_floor`(6σ) ↔ `inside_floor`(2σ) 를 보간하고 hat 에는 w 를 곱한다. 이유: 껍질이 제품 옆 배경을
+끌어들여 잡음 알갱이 덩어리와 매끈한 밖 사이에 날카로운 경계가 생기고, 대비가 약한 패치에서는 임계값 때문에 패턴 조각 사이에 "벽"이 남아 검수에서 오탐 원인으로
+지적됐다. 표본 300 패치의 출력 알갱이(고주파 절대값 평균)는 v3 안 7.0 / 껍질 보완 7.2 / 밖 1.8 → v5 패턴 6.5 / 밖 3.9. 파라미터는 `PREPROCESS_PARAMS`.
 
 ### 모양 기준 4범주 재매핑·범주별 검수 폴더 (`scripts/split_by_category.py`, 2026-10-20)
 
@@ -302,10 +308,27 @@ px 기준, 기본 60)로 다시 매긴 **마스터**를 만들고, 마스터를 
 
 ```bash
 python scripts/split_by_category.py DS --out MASTER --groups GROUPS            # 재매핑 + 분할
-python scripts/split_by_category.py --merge-back GROUPS --out MASTER           # 그룹에서 고친 labels/·review_state.json 을 마스터로 (바뀐 것만)
+python scripts/split_by_category.py --merge-back GROUPS --out MASTER           # 그룹의 labels_reviewed/·labels_auto/·review_state.json 을 마스터로 (바뀐 것만)
 ```
 
 2026-10-20 `SL_defects/relabeling_20251219_20260106_patch896_noec_pp_4cat`(마스터)·`…_4cat_groups/` 를 이렇게 만들었다. 구성은 `SL_defects/README.md`.
+
+### 전처리를 모델 앞단 레이어로 (`scripts/preprocess_torch.py`, 2026-10-21)
+
+`preprocess_dataset.py` 의 v5 전처리를 고정 torch 레이어 `FringeNormalize` 로 옮긴 것. 학습 파라미터 없음, ONNX opset 17(GridSample)·TensorRT 8.5 이상에서 동작.
+입력 (B,1|3,H,W) 0\~255 → 출력 (B,3,H,W) 0\~1. `out='gray'` 는 `--mode gray` PNG 와 같은 값(세 채널 동일), `'bgr'`/`'rgb'` 는 `--mode 3ch` 의 채널.
+
+```python
+from scripts.preprocess_torch import FringeNormalize, WithPreprocess
+net = WithPreprocess(model, out='gray')        # model 은 0~1 3채널 입력을 받는 네트워크; 학습·ONNX 내보내기 모두 이 래퍼로
+y = FringeNormalize(out='gray')(x)             # 레이어만 쓸 때
+python scripts/preprocess_torch.py --check DS --n 20 --onnx /tmp/fn.onnx   # numpy 버전과 비교 + ONNX·onnxruntime 검증
+```
+
+- numpy 버전과의 차이(ONNX 호환을 위한 근사): 잡음 MAD → 평균 절대편차, 원형 SE → 정사각 max-pool, 구멍 메우기 → 정사각 closing(`hole_close`)만,
+  선형 SE → 회전 후 1×line max-pool. 896 패치 20장 기준 gray 출력 평균 절대차 약 6.8/255, 상관 0.95 (v5, 2026-10-21). 전처리본 PNG 로 학습한 모델에 이 레이어를 붙여 원본 입력으로 쓸 때는 이 차이를 감안해
+  (가능하면 레이어를 붙인 채로 학습하거나 미세조정) 한다.
+- ultralytics 처럼 자체 trainer 를 쓰는 경우: 학습은 전처리본 PNG 로 하고, 내보낼 때 `WithPreprocess(yolo_model)` 로 감싸 ONNX 로 내보내면 현장 rov 는 원본 3채널을 그대로 넣으면 된다.
 
 ### 결함 패치 학습·평가 (`scripts/train_defects.py`, `scripts/eval_defects.py`, 2026-10-19)
 
