@@ -13,7 +13,9 @@ numpy 버전과 다른 점 (ONNX/TensorRT 에서 되는 연산만 쓰기 위해)
   - 25px 원형 열림·닫힘, 41px 원형 opening/closing: 정사각 max-pool
   - 패턴 가중 w 의 구멍 메우기: (w>0.5 를 hole_close px 정사각 닫힘)의 배경을 1/hole_scale 해상도에서 테두리 씨앗으로 max-pool 전파해,
     닿지 않는 배경 = 둘러싸인 구멍 → w=1 (연결성분 대신). 닫힘 자체로 w 를 올리지는 않는다(numpy 와 같음)
-  - 줄무늬 방향 선형 SE: 영상을 줄무늬가 가로가 되게 회전(grid_sample, 양선형)한 뒤 1×line max-pool, 되돌림
+  - 줄무늬 방향 선형 SE: 영상을 줄무늬가 가로가 되게 회전(grid_sample, 양선형)한 뒤 1×line max-pool, 되돌림. 입력이 448² 보다 크면
+    회전·선형 SE 를 1/⌈max(H,W)/448⌉ 해상도에서 하고 업샘플. 줄무늬 각도는 1/4 해상도 구조 텐서로 (TensorRT 10.1 이 896² 원해상도 각도 → GridSample
+    조합에서 빌드 중 FPE 로 죽음, 2026-10-21 확인; 1/4 해상도 각도면 정상)
 학습 파라미터는 없다(고정 레이어). ONNX opset 17 이상 (GridSample), TensorRT 8.5 이상.
 
 python scripts/preprocess_torch.py --check DS [--n 20] [--onnx OUT.onnx]   # numpy 버전과 비교 + ONNX 내보내기·onnxruntime 검증
@@ -34,12 +36,14 @@ def _gauss1d(sigma):
 
 class FringeNormalize(nn.Module):
     def __init__(self, sigma=25.0, line=61, disk=41, denoise=1.2, valid_mean=12.0, r0=1.5, r1=4.0, outside_floor=6.0, inside_floor=2.0,
-                 hole_close=101, w_sigma=25.0, hole_scale=8, hole_iters=64, scale=255.0, out='gray'):
+                 hole_close=101, w_sigma=25.0, hole_scale=8, hole_iters=64, scale=255.0, out='gray', rotate=True, hole=True):
         super().__init__()
         assert out in ('gray', 'bgr', 'rgb')
         self.sigma, self.line, self.disk, self.denoise = sigma, int(line), int(disk), denoise
         self.valid_mean, self.r0, self.r1, self.outside_floor, self.inside_floor = valid_mean, r0, r1, outside_floor, inside_floor
         self.hole_close, self.hole_scale, self.hole_iters, self.scale, self.out = int(hole_close), int(hole_scale), int(hole_iters), scale, out
+        self.rotate, self.hole = bool(rotate), bool(hole)                 # 진단용: 회전 선형 SE / 구멍 채우기 끄기
+        self.rot_max = 448                                                # TensorRT 10.1 GridSample 이 896² 에서 빌드 중 FPE → 회전은 ≤448² 로 줄여서
         self.stat_scale = 4                                           # σ25 통계·w 는 1/4 해상도에서 계산 후 업샘플
         self.register_buffer('k_sigma', _gauss1d(sigma / self.stat_scale))
         self.register_buffer('k_w', _gauss1d(w_sigma / self.stat_scale))
@@ -79,7 +83,9 @@ class FringeNormalize(nn.Module):
         return self._erode(self._dilate(x, kh, kw), kh, kw)
 
     def _stripe_angle(self, x):
-        """줄무늬 진행 방향(라디안). 구조 텐서의 지배 gradient 방향 + 90°."""
+        """줄무늬 진행 방향(라디안). 구조 텐서의 지배 gradient 방향 + 90°. 1/4 해상도에서 계산한다
+        (방향은 전역값이라 충분하고, TensorRT 10.1 은 896² 원해상도 합 → GridSample 격자 조합에서 빌드 중 FPE 로 죽는다; 2026-10-21 확인)."""
+        x = F.avg_pool2d(x, 4, 4)
         gx = F.conv2d(F.pad(x, (1, 1, 1, 1), mode='reflect'), self.sobel_x)
         gy = F.conv2d(F.pad(x, (1, 1, 1, 1), mode='reflect'), self.sobel_y)
         jxx = (gx * gx).sum(dim=(1, 2, 3))
@@ -107,7 +113,7 @@ class FringeNormalize(nn.Module):
             x = x.mean(dim=1, keepdim=True)
         x = x.float() * (255.0 / self.scale)                        # 0~255 로 맞춤
         ss = self.stat_scale
-        H, W = x.shape[-2:]
+        H, W = int(x.shape[-2]), int(x.shape[-1])
         up = lambda t: F.interpolate(t, size=(H, W), mode='bilinear', align_corners=False)  # noqa: E731
         xs_ = F.avg_pool2d(x, ss, ss)                                 # 1/4 해상도 통계
         m_s = self._blur(xs_, self.k_sigma)
@@ -135,17 +141,29 @@ class FringeNormalize(nn.Module):
         for _ in range(self.hole_iters):
             reach = F.max_pool2d(reach, 3, 1, 1) * bg
         hole = F.interpolate((bg - reach).clamp(0, 1), size=w.shape[-2:], mode='nearest') * (1.0 - vmc)
-        w = torch.maximum(w, hole)
+        if self.hole:
+            w = torch.maximum(w, hole)
         w = up(self._blur(w, self.k_w))
         floor = self.outside_floor + (self.inside_floor - self.outside_floor) * w
         s = torch.sqrt(v + (floor * sn_loc) ** 2)
         z = ((x - m) / s).clamp(-3, 3)
         # 줄무늬 방향 선형 opening/closing (회전 → 가로 max-pool → 되돌림) 과 정사각 opening/closing
         d = self._blur(x, self.k_den)
-        ang = self._stripe_angle(x)
-        dr = self._rotate(d, -ang)
-        op_l = self._rotate(self._open(dr, 1, self.line), ang)
-        cl_l = self._rotate(self._close(dr, 1, self.line), ang)
+        if self.rotate:
+            ang = self._stripe_angle(x)
+            rs = int(max(1, -(-max(int(H), int(W)) // self.rot_max)))     # 회전·선형 SE 는 1/rs 해상도(≤448²)에서, 결과는 업샘플 (파이썬 int 로 고정)
+            if rs > 1:
+                ds_ = F.avg_pool2d(d, rs, rs)
+                ln = int(max(3, (self.line // rs) | 1))
+                dr = self._rotate(ds_, -ang)
+                op_l = up(self._rotate(self._open(dr, 1, ln), ang))
+                cl_l = up(self._rotate(self._close(dr, 1, ln), ang))
+            else:
+                dr = self._rotate(d, -ang)
+                op_l = self._rotate(self._open(dr, 1, self.line), ang)
+                cl_l = self._rotate(self._close(dr, 1, self.line), ang)
+        else:
+            op_l, cl_l = self._open(d, 1, self.line), self._close(d, 1, self.line)
         op = torch.maximum(op_l, self._open(d, self.disk, self.disk))
         cl = torch.minimum(cl_l, self._close(d, self.disk, self.disk))
         wh = ((d - op) / s).clamp(0, 4) * w

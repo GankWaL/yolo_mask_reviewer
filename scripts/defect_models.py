@@ -10,7 +10,7 @@
    - 내보내기: `model.export_mode = True` → `(outputs, proto)`; outputs = [B, 4 + nc + 32, N] (cx,cy,w,h 픽셀, 클래스 점수, 마스크 계수),
      proto = [B, 32, H/4, W/4]. rov detection_block 이 YOLO 와 똑같이 읽는다 (yaml: detection_output_name=outputs, proto_output_name=proto,
      seg_channels 32, seg_h/w = H/4). 마스크 계수는 클래스 원-핫, proto 채널 k = 클래스 k 확률의 로짓 → sigmoid(coeff·proto) = 클래스 확률, 0.5 임계 그대로.
-3) `SemanticToYoloSeg`: 연결성분을 ONNX/TensorRT 호환 연산만으로 — 전경 마스크를 1/cc_scale 로 줄여 3×3 max-pool 전파(iters 회)로 성분 id·bbox·점수를 모으고,
+3) `SemanticToYoloSeg`: 연결성분을 ONNX/TensorRT 호환 연산만으로 — 전경 마스크를 1/cc_scale(기본 4) 로 줄여 3×3 max-pool 전파(iters 회, 기본 100)로 성분 id·bbox·점수를 모으고,
    성분 대표 픽셀을 TopK 로 뽑아 고정 길이 N(max_det) 검출로 만든다. 성분 사이에는 배경이 있어 전파가 섞이지 않는다 (8-연결).
 
 python scripts/defect_models.py --test            # 합성 마스크로 OpenCV 연결성분과 대조 + ONNX 내보내기·onnxruntime 일치 확인
@@ -73,8 +73,9 @@ class ConvNeXtUNet(nn.Module):
 # 시맨틱 로짓 → YOLO-seg 출력
 # ----------------------------------------------------------------------------------------------
 class SemanticToYoloSeg(nn.Module):
-    def __init__(self, nc, bg_channel=0, cc_scale=2, iters=150, max_det=300, min_area=4.0, fg_thresh=0.5,
+    def __init__(self, nc, bg_channel=0, cc_scale=4, iters=100, max_det=300, min_area=4.0, fg_thresh=0.5,
                  proto_channels=32, proto_stride=4):
+        # cc_scale 4·iters 100: 448 입력에서 112² 맵, 성분 지름 400px(448 기준)까지. bbox 는 ±cc_scale px 여유 (마스크 crop 용이라 충분)
         super().__init__()
         self.nc, self.bg, self.s, self.iters, self.max_det = nc, bg_channel, int(cc_scale), int(iters), int(max_det)
         self.min_area, self.fg_thresh, self.pc, self.ps = float(min_area), float(fg_thresh), int(proto_channels), int(proto_stride)
@@ -107,7 +108,8 @@ class SemanticToYoloSeg(nn.Module):
         x0 = (w - 1) - g(xmin_n)
         y0 = (h - 1) - g(ymin_n)
         x1, y1 = g(xmax), g(ymax)
-        bw, bh = (x1 - x0 + 1.0) * s, (y1 - y0 + 1.0) * s
+        # 저해상 셀 경계 때문에 작게 잡히지 않도록 양쪽에 반 셀씩 여유 (마스크 crop 상자라 커도 무방)
+        bw, bh = (x1 - x0 + 1.0) * s + s, (y1 - y0 + 1.0) * s + s
         cx, cy = (x0 + x1 + 1.0) * 0.5 * s, (y0 + y1 + 1.0) * 0.5 * s
         valid = ((topv > 0) & (bw * bh >= self.min_area)).to(logits.dtype)
         cls_scores = torch.stack([torch.gather(flat(cls_max)[:, c], 1, topi) for c in range(self.nc)], dim=1) * valid.unsqueeze(1)  # (B,nc,k)
@@ -140,15 +142,21 @@ class DefectUNet(nn.Module):
 # ----------------------------------------------------------------------------------------------
 # YOLO: 전처리 층을 0번에 넣은 yaml + 가중치 이식
 # ----------------------------------------------------------------------------------------------
-def make_yolo_with_preprocess(out_yaml, size='s', nc=4, pre_out='bgr', pretrained=None):
-    """ultralytics yolo26{size}-seg.yaml 에 FringeNormalize 를 0번 층으로 넣은 yaml 을 쓰고, YOLO 객체를 돌려준다.
-    pretrained(.pt) 를 주면 층 인덱스를 +1 밀어 이식한다 (Segment 헤드의 nc 가 다르면 그 층은 빼고)."""
-    import yaml
+def register_ultralytics():
+    """ultralytics parse_model 이 yaml 의 FringeNormalizeLayer 를 찾을 수 있게 등록 (학습·로드 전에 한 번 호출)."""
     import ultralytics.nn.tasks as tasks
+    tasks.FringeNormalizeLayer = FringeNormalizeLayer
+
+
+def make_yolo_with_preprocess(out_yaml, size='s', nc=4, pre_out='bgr', pretrained=None, scale=1.0, save_pt=None):
+    """ultralytics yolo26{size}-seg.yaml 에 FringeNormalize 를 0번 층으로 넣은 yaml 을 쓰고, YOLO 객체를 돌려준다.
+    pretrained(.pt) 를 주면 층 인덱스를 +1 밀어 이식한다 (Segment 헤드의 nc 가 다르면 그 층은 빼고).
+    scale: ultralytics 는 이미지를 0~1 로 넣으므로 기본 1.0 (ONNX 입력도 0~1 — rov preprocess 와 같음).
+    save_pt: 이식한 가중치를 ultralytics 형식 .pt 로 저장 — **학습은 이 .pt 로 시작해야 이식 가중치가 유지된다**
+    (yaml 로 만든 모델로 train() 하면 trainer 가 yaml 에서 다시 만들어 가중치가 사라진다)."""
+    import yaml
     from ultralytics import YOLO
-    from ultralytics.utils import checks  # noqa: F401
-    tasks.FringeNormalizeLayer = FringeNormalizeLayer           # parse_model 이 globals() 에서 찾는다
-    from ultralytics.cfg import get_cfg  # noqa: F401
+    register_ultralytics()
     from ultralytics.nn.tasks import yaml_model_load
     d = yaml_model_load(f'yolo26{size}-seg.yaml')
     def shift(f):
@@ -157,9 +165,13 @@ def make_yolo_with_preprocess(out_yaml, size='s', nc=4, pre_out='bgr', pretraine
         return [shift(v) for v in f]
     for sec in ('backbone', 'head'):
         d[sec] = [[shift(l[0])] + list(l[1:]) for l in d[sec]]
-    d['backbone'] = [[-1, 1, 'FringeNormalizeLayer', [pre_out]]] + d['backbone']
+    d['backbone'] = [[-1, 1, 'FringeNormalizeLayer', [pre_out, float(scale)]]] + d['backbone']
     d['nc'] = nc
-    d.pop('scale', None)
+    # ultralytics 는 파일 이름의 글자(yolo26s…)로 scale 을 정하므로, 이름과 무관하게 size 의 depth/width/max_channels 를 yaml 에 박아 둔다
+    if 'scales' in d:
+        dm, wm, mc = d['scales'][size][:3]
+        d['depth_multiple'], d['width_multiple'], d['max_channels'] = dm, wm, mc
+        d.pop('scales'); d.pop('scale', None)
     with open(out_yaml, 'w') as f:
         yaml.safe_dump(d, f, sort_keys=False)
     model = YOLO(out_yaml, task='segment')
@@ -175,6 +187,13 @@ def make_yolo_with_preprocess(out_yaml, size='s', nc=4, pre_out='bgr', pretraine
         ok = {k: v for k, v in shifted.items() if k in dst and dst[k].shape == v.shape}
         model.model.load_state_dict(ok, strict=False)
         print(f'pretrained 이식: {len(ok)}/{len(dst)} 텐서 (모양 다른 {len(shifted) - len(ok)}개 제외, 대부분 nc 다른 헤드)')
+    if save_pt:
+        import copy
+        from ultralytics.utils import DEFAULT_CFG_DICT
+        m = copy.deepcopy(model.model).half()
+        m.args = {k: v for k, v in DEFAULT_CFG_DICT.items()}
+        torch.save({'model': m, 'ema': None, 'epoch': -1, 'train_args': {'task': 'segment', 'imgsz': 448}, 'date': __import__('datetime').datetime.now().isoformat()}, save_pt)
+        print('saved', save_pt)
     return model
 
 
@@ -193,7 +212,7 @@ def _test():
     logits = torch.full((1, nc + 1, H, W), -4.0); logits[0, 0] = 4.0
     for c in range(1, nc + 1):
         m = torch.from_numpy((lab == c).copy()); logits[0, c][m] = 6.0; logits[0, 0][m] = -6.0
-    post = SemanticToYoloSeg(nc, cc_scale=2, iters=150).eval()
+    post = SemanticToYoloSeg(nc).eval()
     with torch.no_grad():
         out, proto = post(logits)
     det = out[0].T.numpy(); det = det[det[:, 4:4 + nc].max(1) > 0.3]
@@ -204,7 +223,16 @@ def _test():
     for st in stats[1:]:
         x, y, w, h = st[:4]; cx, cy = x + w / 2, y + h / 2
         j = np.argmin((det[:, 0] - cx) ** 2 + (det[:, 1] - cy) ** 2); err.append((abs(det[j, 2] - w), abs(det[j, 3] - h)))
-    err = np.array(err); print(f'  bbox 폭·높이 오차 평균 {err.mean(0).round(2)} px, 최대 {err.max(0)} px (cc_scale 2 → 최대 2px 기대)')
+    err = np.array(err); print(f'  bbox 폭·높이 오차 평균 {err.mean(0).round(2)} px, 최대 {err.max(0)} px (cc_scale {post.s} → 최대 {post.s}px 기대)')
+    if torch.cuda.is_available():
+        import time
+        pg = post.to('cuda:0'); lg = logits.to('cuda:0')
+        with torch.no_grad():
+            for _ in range(5): pg(lg)
+            torch.cuda.synchronize(); t = time.time()
+            for _ in range(20): pg(lg)
+            torch.cuda.synchronize(); print(f'  후처리 GPU 시간 {(time.time() - t) / 20 * 1000:.2f} ms/장 (448, 이 PC)')
+        post.to('cpu')
     cls_ok = sum(int(det[np.argmin((det[:, 0] - (st[0] + st[2] / 2)) ** 2 + (det[:, 1] - (st[1] + st[3] / 2)) ** 2), 4:4 + nc].argmax() + 1 == lab[st[1] + st[3] // 2, st[0] + st[2] // 2]) for st in stats[1:] if lab[st[1] + st[3] // 2, st[0] + st[2] // 2] > 0)
     print(f'  클래스 일치 {cls_ok}/{n_cc - 1}')
     # 전체 모델 ONNX

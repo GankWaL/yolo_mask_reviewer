@@ -28,16 +28,31 @@ def main():
     ap.add_argument('--workers', type=int, default=8)
     ap.add_argument('--patience', type=int, default=20)
     ap.add_argument('--no-amp', action='store_true', help='AMP(fp16) 끔 — 896 입력·작은 batch 에서 seg loss 가 NaN 으로 발산할 때')
+    ap.add_argument('--pre', action='store_true', help='FringeNormalize(v5) 전처리 층을 0번 층으로 넣은 모델로 학습 (scripts/defect_models.py; 학습 입력은 원본 패치)')
+    ap.add_argument('--pre-out', default='bgr', help="--pre 일 때 전처리 출력: bgr(top-hat/z/black-hat 3채널) 또는 gray")
+    ap.add_argument('--pre-size', default='s', help='--pre 일 때 yolo26 크기 (s/m/x)')
     ap.add_argument('--resume', action='store_true')
     a = ap.parse_args()
 
     from ultralytics import YOLO
+    if a.pre:
+        import sys
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+        import yaml as _yaml
+        from defect_models import make_yolo_with_preprocess, register_ultralytics
+        register_ultralytics()
+        nc = len(_yaml.safe_load(open(a.data))['names'])
+        os.makedirs(os.path.join(a.runs, a.name), exist_ok=True)
+        pre_yaml = os.path.join(a.runs, a.name, f'yolo26{a.pre_size}-seg-fn.yaml')
+        pre_pt = os.path.join(a.runs, a.name, f'yolo26{a.pre_size}-seg-fn-init.pt')
+        make_yolo_with_preprocess(pre_yaml, size=a.pre_size, nc=nc, pre_out=a.pre_out, pretrained=a.base, save_pt=pre_pt)
+        a.base = pre_pt
     if a.resume:
         YOLO(os.path.join(a.runs, a.name, 'weights', 'last.pt')).train(resume=True)
         return
     YOLO(a.base).train(
         data=a.data, epochs=a.epochs, imgsz=a.imgsz, batch=a.batch, device=a.device, workers=a.workers,
-        project=a.runs, name=a.name, exist_ok=False,
+        project=a.runs, name=a.name, exist_ok=a.pre,
         optimizer=a.optimizer, lr0=a.lr0, cos_lr=True, warmup_epochs=1.0, warmup_bias_lr=0.0, patience=a.patience,
         mosaic=0.0, close_mosaic=0,   # 모자이크 끔 (공통 규칙)
         fliplr=0.5, flipud=0.5,       # 결함은 방향이 없다

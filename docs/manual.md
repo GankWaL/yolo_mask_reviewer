@@ -327,6 +327,27 @@ python scripts/apply_label_criteria.py MASTER --orig ORIG_PATCH_DS --out MASTER_
 출력: `MASTER_v2/`(images 하드링크, labels/, manifest `changed` 열, `changes.csv`, dataset.yaml `criteria:`)와 `MASTER_v2_review/{1_reassigned,2_merged,3_deleted,4_recheck}`.
 `3_deleted` 의 라벨은 삭제 대상 인스턴스만(옛 범주)이라 검수 툴에서 확정(ok)=삭제 동의, 보류=유지로 본다. 기준 수치를 바꾸면 원래 마스터에 다시 돌린다 (v2 제자리 수정 금지).
 
+### 검수 결과 합치기 + 학습/검증 분할 (`scripts/make_defect_trainval.py`, 2026-10-22)
+
+기준 적용 마스터(v2)에 확인 검수 폴더(`…_v2_review`)의 결과를 합쳐 최종 마스터를 만들고, 촬영 묶음(프레임 stem 에서 끝 두 토큰을 뺀 것) 단위로 train/valid(/test) 를 나눈다.
+이미지는 `--orig` 의 **원본 패치**를 하드링크하고 라벨은 복사한다. 제외(reject)는 `--reject exclude`(기본, 패치를 분할에서 뺌·`train_exclude=1`) 또는 `revert`(규칙 적용 전 라벨로),
+3_deleted 의 제외는 `--deleted-reject agree`(기본, 삭제 그대로) 또는 `exclude`. `--test-frames` 프레임은 `--test exclude`(기본) 면 test 폴더로만 간다.
+
+```bash
+python scripts/make_defect_trainval.py V2 --review V2_review --old OLD_MASTER --orig ORIG_PATCH_DS --out-master FINAL --out-root ROOT --name NAME \
+    --test-frames test_frames.txt [--val-frac 0.15 --seed 0]
+```
+
+### 조건부 재검수 폴더 (`scripts/collect_review_subset.py`, 2026-10-22)
+
+범주·긴변·면적·길쭉함 조건에 맞는 인스턴스가 든 패치만 모아 검수 툴용 폴더를 만든다 (라벨은 패치 전체, 이미지는 `--images-from` 의 하드링크 — 전처리본을 주면 그 이미지로 검수).
+검수 뒤 `--apply` 로 `labels_reviewed/` 를 원본 데이터셋의 `labels/` 에 복사하고 review_state 를 합친다.
+
+```bash
+python scripts/collect_review_subset.py DS --out OUT --cat spot --min-maxside 40 --images-from PP_DS --tag spot_big
+python scripts/collect_review_subset.py DS --apply OUT
+```
+
 ### 전처리를 모델 앞단 레이어로 (`scripts/preprocess_torch.py`, 2026-10-21)
 
 `preprocess_dataset.py` 의 v5 전처리를 고정 torch 레이어 `FringeNormalize` 로 옮긴 것. 학습 파라미터 없음, ONNX opset 17(GridSample)·TensorRT 8.5 이상에서 동작.
@@ -359,11 +380,25 @@ python scripts/defect_models.py --test                       # 합성 마스크:
 python scripts/defect_models.py --export-unet OUT.onnx --weights state.pt --hw 448 --nc 4
 ```
 
-- `SemanticToYoloSeg`: 전경(1−배경확률 ≥ 0.5)을 1/2 해상도로 줄여 3×3 max-pool 전파 150회로 성분 id·bbox·점수·클래스별 최대 확률을 모으고(성분 사이에 배경이 있어 섞이지 않음),
+- `SemanticToYoloSeg`: 전경(1−배경확률 ≥ 0.5)을 1/4 해상도로 줄여 3×3 max-pool 전파 100회로 성분 id·bbox·점수·클래스별 최대 확률을 모으고(성분 사이에 배경이 있어 섞이지 않음),
   성분 대표 픽셀을 TopK(300) 로 뽑아 YOLO 검출 행으로 만든다. 마스크 계수는 클래스 원-핫, proto 채널 k = 클래스 k 확률의 로짓 → rov 의 `sigmoid(coeff·proto) > 0.5` 가 곧 클래스 확률 0.5 임계.
-  bbox 오차 ≤ 1px(1/2 해상도), 전파 150회 = 1/2 해상도에서 지름 300px(원본 600px)까지. 더 큰 성분은 쪼개질 수 있으니 896 입력이면 `iters` 를 늘린다.
+  bbox 는 셀 단위(±4px, 반 셀 여유를 더함), 전파 100회 = 1/4 해상도에서 지름 400px(448 기준)까지. 896 입력이면 `iters` 를 200 으로. 후처리 GPU 시간은 이 PC 에서 1 ms/장.
 - rov `detection.yaml`: `detection_output_name: outputs`, `proto_output_name: proto`, `seg_channels 32`, `seg_h/w = H/4`, 클래스 수 = nc(4범주). 출력 이름은 YOLO 내보내기(output0/output1)와 다르니 yaml 에서 맞춘다.
 - 사전학습 이식: Segment 헤드의 nc 가 다른 텐서만 제외되고 나머지는 모두 옮겨진다(실행 시 개수 출력).
+
+### 4범주 결함 학습 — 전처리 층 포함 (`scripts/train_defects.py --pre`, `scripts/train_unet_defects.py`, 2026-10-22)
+
+```bash
+# YOLO: FringeNormalize(v5) 를 0번 층으로 넣고 yolo26s-seg.pt 를 한 칸 밀어 이식한 init.pt 에서 학습 (학습 입력은 원본 패치, 0~1 스케일은 ultralytics 가 맞춤)
+CUDA_DEVICE_ORDER=PCI_BUS_ID python scripts/train_defects.py DATA.yaml --pre --base yolo26s-seg.pt --name NAME --imgsz 448 --batch 32 --device 1
+# UNet: DefectUNet(FringeNormalize → DINOv3-ConvNeXt-T UNet), CE+Dice, 빈 패치 샘플링 가중 0.3, mIoU 최고 저장
+CUDA_DEVICE_ORDER=PCI_BUS_ID python scripts/train_unet_defects.py DATA.yaml --name NAME --img 448 --batch 16 --device 0
+python scripts/defect_models.py --export-unet OUT.onnx --weights RUNS/NAME/best.pt --hw 448 --nc 4     # YOLO-seg 형식 ONNX
+```
+
+- `--pre` 는 run 폴더에 `yolo26{size}-seg-fn.yaml`·`…-fn-init.pt` 를 만든 뒤 그 .pt 로 학습한다 (yaml 로 만든 모델로 `train()` 하면 trainer 가 다시 만들어 이식 가중치가 사라진다).
+  학습된 .pt 를 열 때는 `from scripts.defect_models import register_ultralytics; register_ultralytics()` 를 먼저 호출한다 (yaml 의 `FringeNormalizeLayer`).
+- 2026-10-22 `SL_defects/runs/cat4_{y26s_448,y26s_896,unet_448}_fn_20261022` 를 `defects_4cat_20261022.yaml` 로 시작했다 (구성은 `SL_defects/README.md`).
 
 ### 결함 패치 학습·평가 (`scripts/train_defects.py`, `scripts/eval_defects.py`, 2026-10-19)
 
