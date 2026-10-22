@@ -42,10 +42,10 @@ def group_key(stem):
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('master', help='기준 적용 마스터 (v2)')
-    ap.add_argument('--review', required=True)
-    ap.add_argument('--old', required=True, help='규칙 적용 전 마스터 (reject revert 용)')
-    ap.add_argument('--orig', required=True, help='원본 패치 데이터셋 (images/)')
-    ap.add_argument('--out-master', required=True)
+    ap.add_argument('--review', help='확인 검수 폴더. 없으면 MASTER 를 이미 합쳐진 최종본으로 보고 분할만 한다 (manifest train_exclude 존중)')
+    ap.add_argument('--old', help='규칙 적용 전 마스터 (reject revert 용)')
+    ap.add_argument('--orig', help='원본 패치 데이터셋 (images/). --review 없이 분할만 할 때는 MASTER 의 이미지를 쓴다')
+    ap.add_argument('--out-master', help='최종 마스터 출력. --review 없으면 MASTER 자체')
     ap.add_argument('--out-root', required=True)
     ap.add_argument('--name', required=True)
     ap.add_argument('--reject', choices=['exclude', 'revert'], default='exclude')
@@ -55,10 +55,18 @@ def main():
     ap.add_argument('--val-frac', type=float, default=0.15)
     ap.add_argument('--seed', type=int, default=0)
     a = ap.parse_args()
-    master, review, old, orig = (os.path.abspath(os.path.expanduser(p)) for p in (a.master, a.review, a.old, a.orig))
-    final = os.path.abspath(os.path.expanduser(a.out_master))
+    master = os.path.abspath(os.path.expanduser(a.master))
     root = os.path.abspath(os.path.expanduser(a.out_root))
     fields, rows = read_csv(os.path.join(master, 'manifest.csv'))
+    if not a.review:
+        final = master
+        exts = {os.path.splitext(f)[0]: f for f in os.listdir(os.path.join(final, 'images'))}
+        out_rows = [dict(r, train_exclude=int(r.get('train_exclude') or 0)) for r in rows]
+        stats, exclude = {'split_only': True}, {r['stem'] for r in out_rows if r['train_exclude']}
+        _split(a, final, root, fields, out_rows, exts, exclude, stats)
+        return
+    review, old, orig = (os.path.abspath(os.path.expanduser(p)) for p in (a.review, a.old, a.orig))
+    final = os.path.abspath(os.path.expanduser(a.out_master))
     labels = {r['stem']: read_lines(os.path.join(master, 'labels', r['stem'] + '.txt')) for r in rows}
     exclude, note = set(), {}
     stats = Counter()
@@ -119,7 +127,10 @@ def main():
     y.pop('preprocess', None)
     with open(os.path.join(final, 'dataset.yaml'), 'w', encoding='utf-8') as f:
         yaml.safe_dump(y, f, allow_unicode=True, sort_keys=False)
-    # 분할
+    _split(a, final, root, fields, out_rows, exts, exclude, stats)
+
+
+def _split(a, final, root, fields, out_rows, exts, exclude, stats):
     test = set(l.strip() for l in open(a.test_frames)) if a.test_frames else set()
     by_group = defaultdict(list)
     test_rows = []
