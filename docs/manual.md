@@ -366,7 +366,7 @@ python scripts/split_review_parts.py DS --apply OUT     # part*/labels_reviewed 
 패치(896) 단위 검수 데이터셋을 **"창 한 번에 추론" 모델 입력과 같은 단위**로 다시 만든다: 프레임 → 마스킹 모델(`make_defect_patches.Masker`) → 패턴 인스턴스 bbox±margin 을 align 배수 창으로
 (`fullpass_defects.full_windows` 규칙, 분할·타일 폴백 없음) → `--scale`(640 모델 = 0.714) 배 축소(INTER_AREA) → v5 전처리 흑백(`preprocess_dataset.preprocess_v5`) PNG.
 라벨은 패치 라벨(YOLO 폴리곤)을 패치 위치(manifest `frame,x,y` 또는 `locate_old_patches.py` 의 CSV)로 프레임 좌표에 합쳐(클래스별 래스터 합집합 → 연결성분) 창으로 잘라 정규화한다.
-겹치는 패치에 걸친 같은 인스턴스는 하나가 된다. 출력 `images/<frame>_x<x>_y<y>.png`, `labels/`, manifest(`source,code,frame,x,y,w,h,scale,n_mask`), `frames.csv`(창 수·라벨 픽셀·창 밖 `lost_px`), dataset.yaml.
+겹치는 패치에 걸친 같은 인스턴스는 하나가 된다. 출력 `images/<frame>_x<x>_y<y>.png`(같은 꼭짓점의 창이 둘이면 `_2`, `_3` …), `labels/`, manifest(`source,code,frame,x,y,w,h,scale,n_mask`), `frames.csv`(창 수·라벨 픽셀·창 밖 `lost_px`), dataset.yaml.
 소스는 여러 개(`--src NAME:PATCH_DS:FRAMES_DIR[:POS_CSV]`), 같은 프레임은 앞 소스 우선, 이미 있는 프레임은 건너뛰어 이어 돌릴 수 있다.
 
 ```bash

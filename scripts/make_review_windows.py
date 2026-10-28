@@ -11,7 +11,7 @@
   --src NAME:PATCH_DS:FRAMES_DIR[:POS_CSV]
     PATCH_DS  images/·labels/·manifest.csv (manifest 에 frame,x,y 가 있으면 그것을 패치 위치로)
     POS_CSV   manifest 에 위치가 없을 때 (locate_old_patches.py 출력: stem,frame,x,y)
-출력 OUT/: images/<frame>_x<x>_y<y>.png, labels/, manifest.csv(stem,source,code,n_inst,classes,width,height,frame,x,y,w,h,scale,n_mask), frames.csv, dataset.yaml.
+출력 OUT/: images/<frame>_x<x>_y<y>.png (같은 꼭짓점의 창이 둘이면 _2, _3 …), labels/, manifest.csv(stem,source,code,n_inst,classes,width,height,frame,x,y,w,h,scale,n_mask), frames.csv, dataset.yaml.
 이미 manifest 에 있는 프레임은 건너뛰므로 소스를 더해 다시 돌릴 수 있다.
 
 python scripts/make_review_windows.py --out OUT --src cat4:MASTER:FRAMES --src old260601:OLD_DS:OLD_FRAMES:POS.csv [--scale 0.714] [--workers 8]
@@ -91,6 +91,7 @@ def _job(args):
     masks = masker(img)
     rows = []
     covered = np.zeros((h, w), np.uint8)
+    used = set()
     for bbox, _m, _s in masks:
         x, y, ww, hh = full_window(bbox, w, h, cfg['margin'], cfg['align'])
         covered[y:y + hh, x:x + ww] = 1
@@ -102,6 +103,11 @@ def _job(args):
         z, wh, bh, _ = preprocess_v5(crop)
         gray = to_gray(z, wh, bh)
         stem = f'{frame}_x{x:04d}_y{y:04d}'
+        k = 2
+        while stem in used:  # 같은 꼭짓점에서 시작하는 창이 둘(크기만 다름)이면 _2, _3 … 을 붙인다 — 덮어쓰기 사고 방지 (2026-10-28)
+            stem = f'{frame}_x{x:04d}_y{y:04d}_{k}'
+            k += 1
+        used.add(stem)
         ipath = os.path.join(out, 'images', stem + '.png')
         tmp = ipath + '.tmp.png'
         cv2.imwrite(tmp, gray)
