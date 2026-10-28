@@ -13,12 +13,20 @@ NMS)를 그대로 따른다. .pt 는 ultralytics predict (yolo26 은 NMS 없는 
   AP50 / AP50-95   conf 0.001 이상 전부로 계산한 COCO 식 AP (101점 보간). 모델에 없는 클래스는 0.
   P / R / F1       conf ≥ --conf(기본 0.3 = rov confidence_threshold) 검출을 IoU 0.5 로 매칭한 정밀도·재현율.
   patch_acc        패치 단위 '결함 있음/없음' 판정 정확도 (conf ≥ --conf 검출이 하나라도 있으면 있음).
+  --rates OUT.csv  미검율·과검율 (2026-10-26). 단위는 패치(patch, 현장 검출기 입력)와 프레임(frame, 제품 양·불 판정; manifest.csv 의 frame 열,
+                   없으면 stem 의 `_x####_y####` 을 떼서 묶음). 클래스별·ALL, conf 0.05…0.95 스윕 + 운영 임계.
+                     miss = 결함 있는 단위인데 그 클래스 검출 0건 ÷ 결함 있는 단위 (ALL 은 클래스 무관)
+                     over = 결함이 전혀 없는 단위인데 (그 클래스) 검출 ≥ 1건 ÷ 결함 없는 단위,  fp_per_neg = 결함 없는 단위당 검출 건수
+                     confuse = 다른 클래스 결함만 있는 단위인데 그 클래스 검출 ≥ 1건 ÷ 그런 단위 (클래스 혼동, 과검에 넣지 않음; 2026-10-27)
+                   인스턴스 단위 미검/과검(1−R, 1−P)은 본 CSV 의 R·P 그대로.
+  --rates-anyclass 클래스별 행에서 검출 클래스를 묻지 않음 (1클래스 모델을 4범주 GT 로 나눠 보거나, 4범주 모델의 클래스 혼동을 미검에서 뺄 때).
 현장 ONNX 의 클래스 id 는 데이터셋 id 와 같은 순서(0 dirt … 4)로 본다 (클래스 수가 적으면 나머지는 없음으로).
 """
 import argparse
 import csv
 import math
 import os
+import re
 import sys
 import time
 
@@ -108,6 +116,11 @@ class OnnxDetector:
 class PtDetector:
     def __init__(self, path, imgsz, conf, device):
         from ultralytics import YOLO
+        try:                                   # 전처리 층(FringeNormalizeLayer)이 든 .pt (scripts/defect_models.py)
+            from defect_models import register_ultralytics
+            register_ultralytics()
+        except Exception:
+            pass
         self.model = YOLO(path)
         self.imgsz, self.conf, self.device = imgsz, conf, device
         self.nc = len(self.model.names)
@@ -131,6 +144,29 @@ class PtDetector:
 
 
 # ---------------------------------------------------------------- QTSeg (semantic → 연결성분 인스턴스)
+class UnetDetector:
+    """scripts/train_unet_defects.py 의 best.pt (DefectUNet: FringeNormalize → ConvNeXt-T UNet). 입력 0~255 1채널을 img 크기로 축소, softmax 확률 → 클래스별 8-연결 성분. 스펙 `이름=unet:PATH`."""
+    def __init__(self, path, device, min_area=30):
+        import torch
+        from defect_models import DefectUNet
+        from qtseg.common import probs_to_instances
+        ck = torch.load(path, map_location='cpu', weights_only=False)
+        self.names = ck['names']; self.img = int(ck.get('img', 448)); self.device = torch.device(f'cuda:{device}' if device != 'cpu' else 'cpu')
+        self.model = DefectUNet(nc=len(self.names), pre_out=ck.get('pre_out', 'bgr'), pretrained=False).to(self.device).eval()
+        self.model.load_state_dict(ck['model']); self._inst = probs_to_instances; self.min_area = min_area; self.nc = len(self.names)
+
+    def __call__(self, gray):
+        import torch
+        h, w = gray.shape[:2]
+        g = cv2.resize(gray, (self.img, self.img), interpolation=cv2.INTER_AREA) if (h, w) != (self.img, self.img) else gray
+        x = torch.from_numpy(g).float()[None, None].to(self.device)
+        with torch.no_grad(), torch.autocast(device_type='cuda', dtype=torch.bfloat16, enabled=self.device.type == 'cuda'):
+            logits = self.model(x)
+        probs = torch.softmax(logits.float(), 1)[0]
+        probs = torch.nn.functional.interpolate(probs[None], size=(h, w), mode='bilinear', align_corners=False)[0].cpu().numpy()
+        return self._inst(probs, self.min_area)
+
+
 class QtsegDetector:
     """qtseg/train_qtseg.py 체크포인트. 클래스 맵의 8-연결 성분이 인스턴스, score = 성분 안 평균 확률. 모델 스펙 `이름=qtseg:PATH`."""
 
@@ -198,7 +234,8 @@ def ap_from_matches(scores, tps, n_gt):
 IOUS = np.round(np.arange(0.5, 0.96, 0.05), 2)
 
 
-def evaluate(name, det, stems, img_dir, lbl_dir, names, conf_op, agnostic=False):
+def evaluate(name, det, stems, img_dir, lbl_dir, names, conf_op, agnostic=False, collect=None):
+    """collect 에 리스트를 주면 패치마다 {'stem', 'gt': 클래스 집합, 'preds': [(cls, conf)]} 를 담는다 (compute_rates 용)."""
     nc = len(names)
     # AP 용: 클래스·IoU 임계마다 (score, tp) 누적
     recs = {c: {t: ([], []) for t in IOUS} for c in range(nc)}
@@ -221,6 +258,8 @@ def evaluate(name, det, stems, img_dir, lbl_dir, names, conf_op, agnostic=False)
         has_gt = bool(gt)
         has_pred = any(p[1] >= conf_op for p in preds)
         patch_ok += int(has_gt == has_pred)
+        if collect is not None:
+            collect.append({'stem': s, 'gt': {c for c, _ in gt}, 'preds': [(p[0], p[1]) for p in preds]})
         for c in range(nc):
             pc = sorted([p for p in preds if p[0] == c], key=lambda p: -p[1])
             gc = [g[1] for g in gt if g[0] == c]
@@ -269,6 +308,73 @@ def evaluate(name, det, stems, img_dir, lbl_dir, names, conf_op, agnostic=False)
     return rows
 
 
+# ---------------------------------------------------------------- 미검율·과검율 (패치·프레임 단위)
+def load_frame_map(root, stems):
+    """stem → 프레임 이름. manifest.csv(frame 열)가 있으면 그것, 없으면 stem 의 `_x####_y####` 접미를 뗀 것."""
+    fm = {}
+    mp = os.path.join(root, 'manifest.csv')
+    if os.path.exists(mp):
+        with open(mp, newline='', encoding='utf-8') as f:
+            for r in csv.DictReader(f):
+                if r.get('frame'):
+                    fm[r['stem']] = r['frame']
+    for s in stems:
+        fm.setdefault(s, re.sub(r'_x\d+_y\d+$', '', s))
+    return fm
+
+
+RATE_CONFS = [round(0.05 * k, 2) for k in range(1, 20)]
+
+
+def compute_rates(name, records, frame_of, names, conf_op, confs=None, any_class=False):
+    """패치·프레임 단위 미검율·과검율. 반환 행: model, level, class, conf, n_pos, n_neg, n_miss, miss, n_over, over, fp_per_neg, n_other, n_confuse, confuse.
+    클래스별 행의 과검(over)은 **결함이 전혀 없는 단위**에 그 클래스 검출이 나온 비율이고, 다른 클래스 결함만 있는 단위(n_other)에
+    그 클래스 검출이 나온 비율은 클래스 혼동(confuse)으로 따로 센다 (과검에 넣지 않음). ALL 행은 혼동이 없다.
+    any_class=True 면 클래스별 행에서도 검출 클래스를 묻지 않는다 (그 클래스 결함이 있는 단위에 어떤 검출이든 있으면 잡은 것) —
+    1클래스 모델을 4범주 GT 로 나눠 볼 때, 또는 4범주 모델의 미검에서 클래스 혼동을 뺄 때."""
+    confs = sorted(set(confs or RATE_CONFS) | {conf_op})
+    units = {'patch': [(r['gt'], r['preds']) for r in records]}
+    fr = {}
+    for r in records:
+        g, p = fr.setdefault(frame_of.get(r['stem'], r['stem']), (set(), []))
+        g |= r['gt']; p.extend(r['preds'])
+    units['frame'] = list(fr.values())
+    rows = []
+    for level, us in units.items():
+        for c in list(range(len(names))) + ['ALL']:
+            pos = [(g, p) for g, p in us if (bool(g) if c == 'ALL' else c in g)]
+            neg = [(g, p) for g, p in us if not g]                                   # 결함이 전혀 없는 단위
+            other = [] if c == 'ALL' else [(g, p) for g, p in us if g and c not in g]  # 다른 클래스 결함만 있는 단위
+            for t in confs:
+                hit = lambda p: [q for q in p if q[1] >= t and (c == 'ALL' or any_class or q[0] == c)]  # noqa: E731
+                n_miss = sum(1 for _, p in pos if not hit(p))
+                n_over = sum(1 for _, p in neg if hit(p))
+                n_fp = sum(len(hit(p)) for _, p in neg)
+                n_conf = sum(1 for _, p in other if hit(p))
+                rows.append({'model': name, 'level': level, 'class': names[c] if c != 'ALL' else 'ALL', 'conf': t,
+                             'n_pos': len(pos), 'n_neg': len(neg), 'n_miss': n_miss, 'miss': n_miss / max(1, len(pos)),
+                             'n_over': n_over, 'over': n_over / max(1, len(neg)), 'fp_per_neg': n_fp / max(1, len(neg)),
+                             'n_other': len(other), 'n_confuse': n_conf, 'confuse': n_conf / max(1, len(other))})
+    return rows
+
+
+RATE_FIELDS = ['model', 'level', 'class', 'conf', 'n_pos', 'n_neg', 'n_miss', 'miss', 'n_over', 'over', 'fp_per_neg', 'n_other', 'n_confuse', 'confuse']
+
+
+def print_rates(rows, conf_op):
+    for r in rows:
+        if abs(r['conf'] - conf_op) < 1e-9:
+            conf_s = f"  혼동 {r['confuse']:.3f} ({r['n_confuse']}/{r['n_other']})" if r['n_other'] else ''
+            print(f"  [{r['level']:5s}] {r['class']:>11s}  pos {r['n_pos']:5d} neg {r['n_neg']:5d}  미검 {r['miss']:.3f} ({r['n_miss']})  과검 {r['over']:.3f} ({r['n_over']})  neg당 FP {r['fp_per_neg']:.2f}{conf_s}")
+
+
+def write_rates(path, rows):
+    with open(path, 'w', newline='', encoding='utf-8') as f:
+        wr = csv.DictWriter(f, fieldnames=RATE_FIELDS)
+        wr.writeheader(); wr.writerows(rows)
+    print('rates csv:', path)
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('test')
@@ -279,6 +385,8 @@ def main():
     ap.add_argument('--csv', default=None)
     ap.add_argument('--limit', type=int, default=0)
     ap.add_argument('--agnostic', action='store_true', help='클래스를 무시하고 전부 defect 하나로 평가 (1클래스 모델 비교용)')
+    ap.add_argument('--rates', default=None, help='패치·프레임 단위 미검율·과검율 CSV (conf 스윕 포함)')
+    ap.add_argument('--rates-anyclass', action='store_true', help='--rates 의 클래스별 행에서 검출 클래스를 묻지 않음 (1클래스 모델을 4범주 GT 로 볼 때)')
     a = ap.parse_args()
 
     root = os.path.abspath(os.path.expanduser(a.test))
@@ -291,22 +399,31 @@ def main():
         stems = stems[:a.limit]
     print(f'{root}: {len(stems)} 패치, 클래스 {names}')
 
-    all_rows = []
+    all_rows, rate_rows = [], []
+    frame_of = load_frame_map(root, stems) if a.rates else {}
+    if a.rates:
+        print(f'프레임 {len(set(frame_of[s] for s in stems))}')
     for spec in a.models:
         name, path = spec.split('=', 1)
         path = os.path.expanduser(path)
-        if path.startswith('qtseg:'):
+        if path.startswith('unet:'):
+            det = UnetDetector(path[5:], a.device)
+        elif path.startswith('qtseg:'):
             det = QtsegDetector(os.path.expanduser(path[6:]), a.device)
         elif path.endswith('.onnx'):
             det = OnnxDetector(path, a.imgsz, 0.001)
         else:
             det = PtDetector(path, a.imgsz, 0.001, a.device)
         print(f'== {name}: {path} (클래스 {det.nc})', flush=True)
-        rows = evaluate(name, det, stems, img_dir, lbl_dir, names, a.conf, a.agnostic)
+        recs = [] if a.rates else None
+        rows = evaluate(name, det, stems, img_dir, lbl_dir, names, a.conf, a.agnostic, collect=recs)
         all_rows.extend(rows)
         for r in rows:
             extra = f"  patch_acc {r['patch_acc']:.3f}  {r['ms_per_patch']:.1f} ms" if 'patch_acc' in r else ''
             print(f"  {r['class']:>11s} n={r['n_gt']:5d}  AP50 {r['AP50']:.3f}  AP50-95 {r['AP50-95']:.3f}  P {r['P']:.3f} R {r['R']:.3f} F1 {r['F1']:.3f}{extra}")
+        if a.rates:
+            rr = compute_rates(name, recs, frame_of, names, a.conf, any_class=a.rates_anyclass)
+            rate_rows.extend(rr); print_rates(rr, a.conf)
     if a.csv:
         fields = ['model', 'class', 'n_gt', 'AP50', 'AP50-95', 'P', 'R', 'F1', 'tp', 'fp', 'fn', 'patch_acc', 'ms_per_patch']
         with open(a.csv, 'w', newline='', encoding='utf-8') as f:
@@ -314,6 +431,8 @@ def main():
             wr.writeheader()
             wr.writerows(all_rows)
         print('csv:', a.csv)
+    if a.rates:
+        write_rates(a.rates, rate_rows)
 
 
 if __name__ == '__main__':

@@ -141,7 +141,7 @@ def main():
             x, y = x.to(device, non_blocking=True), y.to(device, non_blocking=True)
             with torch.autocast(device_type='cuda', dtype=torch.bfloat16, enabled=amp):
                 logits = model(x)[0]
-            loss, ce, dice = crit(logits.float(), y)
+            loss, ce, dice, *_ = crit(logits.float(), y)
             opt.zero_grad(set_to_none=True)
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), 5.0)

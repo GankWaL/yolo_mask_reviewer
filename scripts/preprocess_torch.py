@@ -36,14 +36,15 @@ def _gauss1d(sigma):
 
 class FringeNormalize(nn.Module):
     def __init__(self, sigma=25.0, line=61, disk=41, denoise=1.2, valid_mean=12.0, r0=1.5, r1=4.0, outside_floor=6.0, inside_floor=2.0,
-                 hole_close=101, w_sigma=25.0, hole_scale=8, hole_iters=64, scale=255.0, out='gray', rotate=True, hole=True):
+                 hole_close=101, w_sigma=25.0, hole_scale=8, hole_iters=64, scale=255.0, out='gray', rotate=True, hole=True, rot_scale=None):
         super().__init__()
         assert out in ('gray', 'bgr', 'rgb')
         self.sigma, self.line, self.disk, self.denoise = sigma, int(line), int(disk), denoise
         self.valid_mean, self.r0, self.r1, self.outside_floor, self.inside_floor = valid_mean, r0, r1, outside_floor, inside_floor
         self.hole_close, self.hole_scale, self.hole_iters, self.scale, self.out = int(hole_close), int(hole_scale), int(hole_iters), scale, out
         self.rotate, self.hole = bool(rotate), bool(hole)                 # 진단용: 회전 선형 SE / 구멍 채우기 끄기
-        self.rot_max = 448                                                # TensorRT 10.1 GridSample 이 896² 에서 빌드 중 FPE → 회전은 ≤448² 로 줄여서
+        self.rot_max = 448                                                # 회전·선형 SE 해상도 상한 (정적 크기일 때 자동 선택)
+        self.rot_scale = rot_scale                                        # 동적 H×W ONNX 용 고정 배율 (예: 4 → 1792 입력도 448 에서 회전). None = 정적 자동
         self.stat_scale = 4                                           # σ25 통계·w 는 1/4 해상도에서 계산 후 업샘플
         self.register_buffer('k_sigma', _gauss1d(sigma / self.stat_scale))
         self.register_buffer('k_w', _gauss1d(w_sigma / self.stat_scale))
@@ -113,8 +114,8 @@ class FringeNormalize(nn.Module):
             x = x.mean(dim=1, keepdim=True)
         x = x.float() * (255.0 / self.scale)                        # 0~255 로 맞춤
         ss = self.stat_scale
-        H, W = int(x.shape[-2]), int(x.shape[-1])
-        up = lambda t: F.interpolate(t, size=(H, W), mode='bilinear', align_corners=False)  # noqa: E731
+        H, W = x.shape[-2], x.shape[-1]                                  # 동적 H×W 내보내기를 위해 int() 로 고정하지 않는다
+        up = lambda t: F.interpolate(t, size=x.shape[-2:], mode='bilinear', align_corners=False)  # noqa: E731
         xs_ = F.avg_pool2d(x, ss, ss)                                 # 1/4 해상도 통계
         m_s = self._blur(xs_, self.k_sigma)
         m = up(m_s)
@@ -138,10 +139,10 @@ class FringeNormalize(nn.Module):
         edge = torch.zeros_like(bg)
         edge[:, :, 0, :] = 1; edge[:, :, -1, :] = 1; edge[:, :, :, 0] = 1; edge[:, :, :, -1] = 1
         reach = edge * bg
-        for _ in range(self.hole_iters):
+        for _ in range(getattr(self, 'hole_iters', 64)):
             reach = F.max_pool2d(reach, 3, 1, 1) * bg
-        hole = F.interpolate((bg - reach).clamp(0, 1), size=w.shape[-2:], mode='nearest') * (1.0 - vmc)
-        if self.hole:
+        hole = F.interpolate((bg - reach).clamp(0, 1), size=vmc.shape[-2:], mode='nearest') * (1.0 - vmc)
+        if getattr(self, 'hole', True):
             w = torch.maximum(w, hole)
         w = up(self._blur(w, self.k_w))
         floor = self.outside_floor + (self.inside_floor - self.outside_floor) * w
@@ -149,9 +150,11 @@ class FringeNormalize(nn.Module):
         z = ((x - m) / s).clamp(-3, 3)
         # 줄무늬 방향 선형 opening/closing (회전 → 가로 max-pool → 되돌림) 과 정사각 opening/closing
         d = self._blur(x, self.k_den)
-        if self.rotate:
+        if getattr(self, 'rotate', True):
             ang = self._stripe_angle(x)
-            rs = int(max(1, -(-max(int(H), int(W)) // self.rot_max)))     # 회전·선형 SE 는 1/rs 해상도(≤448²)에서, 결과는 업샘플 (파이썬 int 로 고정)
+            # getattr: 옛 체크포인트(.pt 에 피클된 층)에 없는 속성은 기본값으로 (하위 호환)
+            rot_scale = getattr(self, 'rot_scale', None); rot_max = getattr(self, 'rot_max', 448)
+            rs = int(rot_scale) if rot_scale else int(max(1, -(-max(int(H), int(W)) // rot_max)))  # 회전·선형 SE 는 1/rs 해상도에서
             if rs > 1:
                 ds_ = F.avg_pool2d(d, rs, rs)
                 ln = int(max(3, (self.line // rs) | 1))

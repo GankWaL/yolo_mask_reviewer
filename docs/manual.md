@@ -348,6 +348,45 @@ python scripts/collect_review_subset.py DS --out OUT --cat spot --min-maxside 40
 python scripts/collect_review_subset.py DS --apply OUT
 ```
 
+### 전수 검수 N 인 분담 폴더 (`scripts/split_review_parts.py`, 2026-10-28)
+
+검수 데이터셋 전체를 N 등분한 검수 폴더 `OUT/part1..N` 을 만든다. **프레임 단위**(manifest `frame`)로 나누고, 프레임의 클래스 묶음별로 섞어 패치 수가 가장 적은 부분에
+돌아가며 배정하므로 부분마다 패치 수·클래스 구성이 비슷하다. 각 part 는 images(`--images-from` 의 하드링크, 전처리본을 주면 그 이미지로 검수) + labels(복사) +
+manifest(`part` 열) + dataset.yaml + 빈 review_state.json 으로, 툴이 그대로 연다. `OUT/parts.csv` 에 stem → part.
+
+```bash
+python scripts/split_review_parts.py DS --out OUT --parts 3 [--images-from PP_DS] [--seed 0]
+python scripts/split_review_parts.py DS --apply OUT     # part*/labels_reviewed → DS/labels (바뀐 것만), review_state 합침 (collect_review_subset.apply)
+```
+
+2026-10-28 `SL_defects/review_fullwin_20261028_parts`: 창 데이터셋(`make_review_windows.py`) 8,459 창 / 7,974 프레임 → 3 × 약 2,820 창 (구성은 `SL_defects/README.md`).
+
+### 패치 라벨 데이터셋 → 프레임 패턴 창(운영 입력 그대로) 검수 데이터셋 (`scripts/make_review_windows.py`, 2026-10-28)
+
+패치(896) 단위 검수 데이터셋을 **"창 한 번에 추론" 모델 입력과 같은 단위**로 다시 만든다: 프레임 → 마스킹 모델(`make_defect_patches.Masker`) → 패턴 인스턴스 bbox±margin 을 align 배수 창으로
+(`fullpass_defects.full_windows` 규칙, 분할·타일 폴백 없음) → `--scale`(640 모델 = 0.714) 배 축소(INTER_AREA) → v5 전처리 흑백(`preprocess_dataset.preprocess_v5`) PNG.
+라벨은 패치 라벨(YOLO 폴리곤)을 패치 위치(manifest `frame,x,y` 또는 `locate_old_patches.py` 의 CSV)로 프레임 좌표에 합쳐(클래스별 래스터 합집합 → 연결성분) 창으로 잘라 정규화한다.
+겹치는 패치에 걸친 같은 인스턴스는 하나가 된다. 출력 `images/<frame>_x<x>_y<y>.png`, `labels/`, manifest(`source,code,frame,x,y,w,h,scale,n_mask`), `frames.csv`(창 수·라벨 픽셀·창 밖 `lost_px`), dataset.yaml.
+소스는 여러 개(`--src NAME:PATCH_DS:FRAMES_DIR[:POS_CSV]`), 같은 프레임은 앞 소스 우선, 이미 있는 프레임은 건너뛰어 이어 돌릴 수 있다.
+
+```bash
+python scripts/make_review_windows.py --out OUT --src cat4:MASTER:FRAMES --src old260601:OLD_DS:OLD_FRAMES:OLD_DS/patch_pos.csv [--scale 0.714 --margin 30 --align 32 --workers 8]
+```
+
+2026-10-28 `SL_defects/review_fullwin_20261028`: 4범주 마스터 4,171 프레임 + 옛 자동 부여본 3,803 프레임 → 창 8,459 (8 워커 약 14분). 구성·제외는 `SL_defects/README.md`.
+
+### 옛 896 패치의 프레임 내 위치 찾기 (`scripts/locate_old_patches.py`, 2026-10-28)
+
+이름이 `<프레임>_<NNNN>` 인 옛 패치(위치 정보 없음)가 원본 프레임 어디서 잘렸는지 픽셀 매칭으로 찾아 `stem,frame,x,y,diff` CSV 를 쓴다.
+줄무늬 패턴은 주기 간격만큼 어긋난 자리도 비슷해서 1/4 축소 NCC 의 **상위 8 봉우리**마다 원 해상도 ±6px 를 정밀 탐색해 평균 절대차가 가장 작은 곳을 고른다 (대부분 0).
+`--max-diff`(기본 1.0)를 넘으면 x,y 를 비운다. 이미 CSV 에 있는 패치는 건너뛴다.
+
+```bash
+python scripts/locate_old_patches.py OLD_DS --frames FRAMES_DIR[,DIR2] --out OLD_DS/patch_pos.csv [--workers 8 --max-diff 3]
+```
+
+2026-10-28 `train_896_260601_4cat_20261026` 38,170 패치(마스터와 겹치지 않는 프레임만): 정확 일치 37,060 · 3px 이내 1,059 · 못 찾음 51 (`--max-diff 3`, 8 워커 약 10분).
+
 ### 전처리를 모델 앞단 레이어로 (`scripts/preprocess_torch.py`, 2026-10-21)
 
 `preprocess_dataset.py` 의 v5 전처리를 고정 torch 레이어 `FringeNormalize` 로 옮긴 것. 학습 파라미터 없음, ONNX opset 17(GridSample)·TensorRT 8.5 이상에서 동작.
@@ -364,6 +403,20 @@ python scripts/preprocess_torch.py --check DS --n 20 --onnx /tmp/fn.onnx   # num
   선형 SE → 회전 후 1×line max-pool. 896 패치 20장 기준 gray 출력 평균 절대차 약 6.8/255, 상관 0.95 (v5, 2026-10-21). 전처리본 PNG 로 학습한 모델에 이 레이어를 붙여 원본 입력으로 쓸 때는 이 차이를 감안해
   (가능하면 레이어를 붙인 채로 학습하거나 미세조정) 한다.
 - ultralytics 처럼 자체 trainer 를 쓰는 경우: 학습은 전처리본 PNG 로 하고, 내보낼 때 `WithPreprocess(yolo_model)` 로 감싸 ONNX 로 내보내면 현장 rov 는 원본 3채널을 그대로 넣으면 된다.
+
+### 옛 1클래스 학습셋에 4범주 종류 자동 부여 (`scripts/pseudo_label_4cat.py`, 2026-10-26)
+
+옛 학습셋(`train_896_260601`, 라벨이 `defect` 하나)을 4범주 학습에 합치기 위해 인스턴스마다 종류를 자동으로 정한다. 이미지는 하드링크(train+val 을 한 폴더로), 라벨은 새로 쓴다.
+
+```bash
+CUDA_DEVICE_ORDER=PCI_BUS_ID python scripts/pseudo_label_4cat.py ~/jhw/data/SL_defects/train_896_260601 --out ~/jhw/data/SL_defects/train_896_260601_4cat_<날짜> \
+    --pt RUNS/cat4_y26s_640_fn_dice_20261023/weights/best.pt --imgsz 640 --unet RUNS/cat4_unet_448_fn_skel_20261023/best.pt [--device 0] [--empty-keep 1.0] [--limit N]
+```
+
+인스턴스마다 위에서부터 처음 맞는 것(수치는 `apply_label_criteria.py` 기준표와 같음): 면적 < 30px²·패턴 밖(v5 w ≥ 0.1 픽셀 없음) 삭제 → ① 4범주 YOLO 검출(conf ≥ 0.1)과 마스크 IoU ≥ 0.3 또는 GT 덮임 ≥ 0.5 로 맞으면 그 종류 →
+② 길쭉함 ≥ 3 → 두께 ≤ 18px 면 scratch 아니면 streak → ③ UNet 확률맵의 마스크 안 전경 비율 ≥ 0.3 이면 전경 다수 클래스(spot 인데 긴변 > 60px 면 streak) → ④ 긴변 ≤ 60px 면 spot →
+⑤ 못 정함(긴변 > 60px; edgecrack 둘레·stain 같은 영역 라벨)은 **그 패치를 통째로 뺀다**(라벨 없는 결함을 배경으로 가르치지 않기 위해). 빈 라벨 패치는 `--empty-keep` 비율만큼 넣는다.
+출력 `OUT/{images,labels,manifest.csv(excluded 열),changes.csv(인스턴스별 판정·출처),dataset.yaml}`. 합친 학습은 yaml 의 `train:` 에 두 폴더를 나열한다 (`SL_defects/defects_4cat_plus260601_20261026.yaml`).
 
 ### 결함 후보 모델 정의 — 전처리 층 포함, UNet 은 YOLO 출력 형식 (`scripts/defect_models.py`, 2026-10-21)
 
@@ -385,6 +438,16 @@ python scripts/defect_models.py --export-unet OUT.onnx --weights state.pt --hw 4
   bbox 는 셀 단위(±4px, 반 셀 여유를 더함), 전파 100회 = 1/4 해상도에서 지름 400px(448 기준)까지. 896 입력이면 `iters` 를 200 으로. 후처리 GPU 시간은 이 PC 에서 1 ms/장.
 - rov `detection.yaml`: `detection_output_name: outputs`, `proto_output_name: proto`, `seg_channels 32`, `seg_h/w = H/4`, 클래스 수 = nc(4범주). 출력 이름은 YOLO 내보내기(output0/output1)와 다르니 yaml 에서 맞춘다.
 - 사전학습 이식: Segment 헤드의 nc 가 다른 텐서만 제외되고 나머지는 모두 옮겨진다(실행 시 개수 출력).
+
+### 최종 검수 데이터셋으로 비교 모델 3종 일괄 학습 (`scripts/train_cat4_all.sh`, 2026-10-22)
+
+```bash
+scripts/train_cat4_all.sh ~/jhw/data/SL_defects/<최종 4범주 마스터> [TAG] [--dry-run]
+```
+
+마스터(패치 데이터셋, manifest 에 `frame`·`train_exclude`, dataset.yaml names 4개)를 받아 ① val = 고정 검수셋 프레임 패치 / train = 나머지 − `train_exclude=1`
+(`subset_dataset.py`, 하드링크) ② `SL_defects/defects_4cat_<TAG>.yaml` ③ yolo26s 448(GPU1)·yolo26s 896(GPU0)·DINOv3-ConvNeXt-T UNet 448(GPU0) 학습을
+nohup 으로 시작한다(로그 `runs/<name>.log`). `--dry-run` 은 분할·yaml 만 만들고 학습 명령을 출력만 한다. 다른 세션의 재검수가 끝나 마스터가 확정되면 이 한 줄로 시작한다.
 
 ### 4범주 결함 학습 — 전처리 층 포함 (`scripts/train_defects.py --pre`, `scripts/train_unet_defects.py`, 2026-10-22)
 
@@ -413,6 +476,16 @@ CUDA_DEVICE_ORDER=PCI_BUS_ID python scripts/train_defects.py ~/jhw/data/SL_defec
 **같은 평가기**로 돌린다. 마스크 IoU 기준 클래스별 AP50·AP50-95(conf 0.001 이상, COCO 101점), 운영 임계(conf 0.3, IoU 0.5)의 P/R/F1,
 패치 단위 결함 유무 정확도(patch_acc), 패치당 추론 시간. 모델에 없는 클래스는 AP 0. 모델 인자는 `이름=경로`. 1클래스(defect) 모델과 견줄 때는
 `--agnostic`(정답·검출의 클래스를 전부 하나로) 으로 돌린다.
+
+**미검율·과검율** (`--rates OUT.csv`, 2026-10-26): mAP 와 별개로 현장 판정 단위의 놓침·오경보를 센다. 단위는 **패치**(현장 검출기 입력)와
+**프레임**(제품 양·불 판정; `manifest.csv` 의 `frame` 열로 패치를 묶고, 없으면 stem 의 `_x####_y####` 을 뗀다). 클래스별·ALL 에 대해
+conf 0.05\~0.95 스윕(0.05 간격) + 운영 임계 행을 CSV 로 낸다 (`fullpass_defects.py --rates` 도 같은 형식, 타일·한 번에 추론 둘 다).
+- `miss` = 결함 있는 단위 중 그 클래스 검출이 0건인 비율 (ALL 은 클래스 무관 "결함 검출 0건"). 인스턴스 단위 미검(1−R)과 달리 마스크가 어긋나도 잡았으면 미검이 아니다.
+- `over` = **결함이 전혀 없는 단위** 중 (그 클래스) 검출 ≥ 1건인 비율, `fp_per_neg` = 결함 없는 단위당 검출 건수(오경보 빈도).
+- `confuse` = 다른 클래스 결함만 있는 단위(`n_other`) 중 그 클래스 검출 ≥ 1건인 비율 — **클래스 혼동**. 과검에는 넣지 않는다 (2026-10-27; 그 전에는 과검에 섞여 있었다). ALL 행은 0.
+  다른 클래스로 잡은 것은 그 클래스의 미검 + 잡힌 클래스의 혼동으로 센다.
+- `--rates-anyclass` 를 주면 클래스별 행에서도 검출 클래스를 묻지 않는다 (1클래스 모델을 4범주 GT 로 나눠 볼 때, 또는 두 수치의 차이로 클래스 혼동을 미검 쪽에서 볼 때;
+  이때 클래스별 과검·혼동은 뜻이 없고 ALL 만 본다).
 
 ```bash
 CUDA_DEVICE_ORDER=PCI_BUS_ID python scripts/eval_defects.py ~/jhw/data/SL_defects/test_fixed_20251222_20251224_patch896 \

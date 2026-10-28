@@ -90,10 +90,44 @@ def read_label_map(lbl_path, w, h, offset=1):
     return y
 
 
-class PatchSegDataset(Dataset):
-    """images/*.png + labels/*.txt 폴더(들) → (x (3,S,S) float, y (S,S) long, stem)."""
+def downscale_label(y, size, num_classes, prio=None):
+    """클래스 맵 (H,W) uint8 → (size,size). nearest 는 1~2px 선을 지우므로, 블록 안에 전경이 하나라도 있으면 전경으로 둔다 (max-pool 식).
+    여러 전경 클래스가 한 블록에 겹치면 덮는 비율 × prio(기본 전부 1) 가 큰 클래스. 확대할 때는 nearest."""
+    h, w = y.shape[:2]
+    if (h, w) == (size, size):
+        return y
+    if h < size:
+        return cv2.resize(y, (size, size), interpolation=cv2.INTER_NEAREST)
+    cov = np.stack([cv2.resize((y == c).astype(np.float32), (size, size), interpolation=cv2.INTER_AREA) for c in range(1, num_classes)])
+    if prio is not None:
+        cov = cov * np.asarray(prio, np.float32)[1:, None, None]
+    out = (cov.argmax(0) + 1).astype(np.uint8)
+    out[cov.max(0) <= 0] = 0
+    return out
 
-    def __init__(self, dirs, img_size=896, augment=False, limit=0):
+
+def skeleton_map(y, num_classes, dilate=1):
+    """클래스 맵 → 클래스별 골격(skimage skeletonize) 을 dilate 만큼 두껍게 한 클래스 맵 (Skeleton Recall 손실용; 배경 0). 골격은 그 클래스 영역 안에만 둔다."""
+    from skimage.morphology import skeletonize
+    s = np.zeros_like(y)
+    k = np.ones((3, 3), np.uint8)
+    for c in range(1, num_classes):
+        m = y == c
+        if not m.any():
+            continue
+        sk = skeletonize(m).astype(np.uint8)
+        if dilate > 0:
+            sk = cv2.dilate(sk, k, iterations=dilate)
+        s[(sk > 0) & m] = c
+    return s
+
+
+class PatchSegDataset(Dataset):
+    """images/*.png + labels/*.txt 폴더(들) → (x (3,S,S) float, y (S,S) long, stem). skeleton=True 면 (x, y, skel (S,S) long, stem).
+
+    label_down: 896 → img_size 로 줄일 때 'max'(전경 보존, 기본) 또는 'nearest'(옛 방식 — 가는 선이 사라진다; 2026-10-23 전엔 이것이었다)."""
+
+    def __init__(self, dirs, img_size=896, augment=False, limit=0, label_down='max', num_classes=None, skeleton=False, skel_dilate=1):
         self.items = []
         for d in dirs:
             d = os.path.expanduser(d)
@@ -106,6 +140,7 @@ class PatchSegDataset(Dataset):
         if limit:
             self.items = self.items[:limit]
         self.img_size = img_size
+        self.label_down, self.num_classes, self.skeleton, self.skel_dilate = label_down, num_classes, skeleton, skel_dilate  # num_classes 없으면 샘플의 max+1
         self.aug = None
         if augment:
             import albumentations as A
@@ -128,21 +163,30 @@ class PatchSegDataset(Dataset):
             r = self.aug(image=g, mask=y)
             g, y = r['image'], r['mask']
         if (h, w) != (self.img_size, self.img_size):
-            y = cv2.resize(y, (self.img_size, self.img_size), interpolation=cv2.INTER_NEAREST)
+            if self.label_down == 'max':
+                y = downscale_label(y, self.img_size, self.num_classes or int(y.max()) + 1)
+            else:
+                y = cv2.resize(y, (self.img_size, self.img_size), interpolation=cv2.INTER_NEAREST)
         x = to_input(g, self.img_size)
+        if self.skeleton:
+            s = skeleton_map(y, self.num_classes or int(y.max()) + 1, self.skel_dilate)
+            return torch.from_numpy(x), torch.from_numpy(y.astype(np.int64)), torch.from_numpy(s.astype(np.int64)), stem
         return torch.from_numpy(x), torch.from_numpy(y.astype(np.int64)), stem
 
 
 # ---------------------------------------------------------------- 손실
 class SegLoss(nn.Module):
-    """CrossEntropy + 전경 클래스 배치 Dice (희소 클래스를 위해 배치 전체 합으로 계산). logits (B,C,H,W), target (B,H,W)."""
+    """CrossEntropy(클래스 가중 가능) + 전경 클래스 배치 Dice (희소 클래스를 위해 배치 전체 합으로 계산) [+ Skeleton Recall].
+    logits (B,C,H,W), target (B,H,W). skel (B,H,W, 클래스 골격 맵; PatchSegDataset(skeleton=True)) 을 주고 skel_weight>0 이면
+    Skeleton Recall(Kirchhoff 2024: 골격 픽셀에서의 soft 재현율 1 − Σp·s/Σs, 배치에 있는 클래스 평균) 을 더한다 — 가는 선의 연결성 보존용.
+    반환 (loss, ce, dice, skel) — 2026-10-23 전엔 (loss, ce, dice)."""
 
-    def __init__(self, num_classes, ce_weight=1.0, dice_weight=1.0, class_weights=None, smooth=1.0):
+    def __init__(self, num_classes, ce_weight=1.0, dice_weight=1.0, class_weights=None, smooth=1.0, skel_weight=0.0):
         super().__init__()
         self.ce = nn.CrossEntropyLoss(weight=class_weights)
-        self.nc, self.wc, self.wd, self.smooth = num_classes, ce_weight, dice_weight, smooth
+        self.nc, self.wc, self.wd, self.smooth, self.ws = num_classes, ce_weight, dice_weight, smooth, skel_weight
 
-    def forward(self, logits, target):
+    def forward(self, logits, target, skel=None):
         ce = self.ce(logits, target)
         p = torch.softmax(logits.float(), 1)[:, 1:]                       # 전경 확률 (B,C-1,H,W)
         oh = F.one_hot(target, self.nc)[..., 1:].permute(0, 3, 1, 2).float()
@@ -151,7 +195,17 @@ class SegLoss(nn.Module):
         present = oh.sum(dim=(0, 2, 3)) > 0                               # 배치에 있는 클래스만
         dice = 1 - (2 * inter + self.smooth) / (union + self.smooth)
         dice = dice[present].mean() if present.any() else dice.sum() * 0
-        return self.wc * ce + self.wd * dice, ce.detach(), dice.detach()
+        loss = self.wc * ce + self.wd * dice
+        sk = dice.detach() * 0
+        if skel is not None and self.ws > 0:
+            so = F.one_hot(skel, self.nc)[..., 1:].permute(0, 3, 1, 2).float()
+            cnt = so.sum(dim=(0, 2, 3))
+            has = cnt > 0
+            if has.any():
+                rec = (p * so).sum(dim=(0, 2, 3)) / cnt.clamp(min=1)
+                sk = (1 - rec)[has].mean()
+                loss = loss + self.ws * sk
+        return loss, ce.detach(), dice.detach(), sk.detach()
 
 
 # ---------------------------------------------------------------- 추론
