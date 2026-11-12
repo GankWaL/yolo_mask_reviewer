@@ -9,6 +9,7 @@
 2026-10-20: imgsz 896·batch 8 의 m/x 는 AMP 에서 seg loss 가 NaN 으로 발산했다(s batch 16 은 정상) → `--no-amp` 로 fp32 학습.
 2026-10-23: 손실 변형 — `--dice W` 인스턴스 마스크 BCE 에 Dice 를 섞음(scripts/defect_losses.py), `--cls-pw P` cls BCE 클래스 가중(ultralytics cls_pw,
 역빈도^P 평균 1 정규화; 0.5 → spot 0.49 · waterstain 0.60 · scratch 1.37 · streak 1.54), `--mask-ratio 2` GT 마스크 1/2 해상도(기본 4).
+2026-11-12: `--cls-loss {bce,focal,ce}` cls(신뢰도) 손실 교체 (scripts/defect_losses.py) — focal = BCE×|t−σ|^γ(`--focal-gamma`), ce = 배경 클래스를 덧붙인 softmax CE.
 """
 import argparse
 import datetime as dt
@@ -34,6 +35,9 @@ def main():
     ap.add_argument('--pre-out', default='bgr', help="--pre 일 때 전처리 출력: bgr(top-hat/z/black-hat 3채널) 또는 gray")
     ap.add_argument('--pre-size', default='s', help='--pre 일 때 yolo26 크기 (s/m/x)')
     ap.add_argument('--dice', type=float, default=0.0, help='인스턴스 마스크 손실에 섞는 Dice 가중 (0 = ultralytics 원본 BCE 만)')
+    ap.add_argument('--cls-loss', default='bce', choices=('bce', 'focal', 'ce'),
+                    help='cls(신뢰도) 손실: bce(원본) / focal(BCE×|t−σ|^γ) / ce(배경 클래스를 덧붙인 softmax CE)')
+    ap.add_argument('--focal-gamma', type=float, default=1.5, help='--cls-loss focal 의 γ')
     ap.add_argument('--cls-pw', type=float, default=0.0, help='cls BCE 클래스 가중 지수 (ultralytics cls_pw; 0 = 없음, 0.5 = 역빈도 제곱근)')
     ap.add_argument('--mask-ratio', type=int, default=4, help='GT 마스크 축소 비율 (ultralytics mask_ratio; 2 면 896 입력에서 448² 마스크)')
     ap.add_argument('--fraction', type=float, default=1.0, help='학습 데이터 비율 (연기 테스트용)')
@@ -53,12 +57,12 @@ def main():
         pre_pt = os.path.join(a.runs, a.name, f'yolo26{a.pre_size}-seg-fn-init.pt')
         make_yolo_with_preprocess(pre_yaml, size=a.pre_size, nc=nc, pre_out=a.pre_out, pretrained=a.base, save_pt=pre_pt)
         a.base = pre_pt
-    if a.dice > 0:
+    if a.dice > 0 or a.cls_loss != 'bce':
         import sys
         sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
         from defect_losses import install_dice_seg_loss
-        install_dice_seg_loss(a.dice)
-        print(f'seg loss: BCE + Dice×{a.dice}')
+        install_dice_seg_loss(a.dice, cls_loss=a.cls_loss, focal_gamma=a.focal_gamma)
+        print(f'seg loss: BCE + Dice×{a.dice}, cls loss: {a.cls_loss}' + (f' γ={a.focal_gamma}' if a.cls_loss == 'focal' else ''))
     if a.resume:
         YOLO(os.path.join(a.runs, a.name, 'weights', 'last.pt')).train(resume=True)
         return

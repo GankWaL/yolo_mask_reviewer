@@ -69,8 +69,12 @@ class Model:
             f = lambda kind: os.path.join(runs, f'{kind}_{t}_{self.tag}.csv')  # noqa: E731
             ev, eva = read_csv(f('eval'), sub), read_csv(f('eval_agn'), sub)
             ra, raa, rac = read_csv(f('rates'), sub), read_csv(f('rates_agn'), sub), read_csv(f('rates_anyclass'), sub)
-            if ev is None and raa is None:
+            missing = [k for k, v in (('eval', ev), ('eval_agn', eva), ('rates', ra), ('rates_agn', raa), ('rates_anyclass', rac))
+                       if v is None]
+            if len(missing) == 5:
                 print(f'경고: {self.name} ({self.tag}) 의 {t} 결과 없음', file=sys.stderr)
+            elif missing:
+                print(f'경고: {self.name} ({self.tag}) 의 {t} 에 {", ".join(missing)} CSV 없음 — 그 칸은 -', file=sys.stderr)
             self.d[t] = {
                 'eval': {r['class']: r for r in ev or []},
                 'eval_agn': {r['class']: r for r in eva or []},
@@ -328,7 +332,7 @@ def main():
         L.append(f'**{tname(t)}**\n\n' + table(['conf'] + names, rows) + '\n')
 
     # §4
-    L.append(f'## 4. 종류별 AP50 / F1 (F1 은 conf {C}, IoU 0.5)\n')
+    L.append('## 4. 종류별 AP50 / F1 (F1 은 평가 때 conf 0.3, IoU 0.5)\n')
     for t in tests:
         cls = classes_of(models, t)
         if not cls:
@@ -363,6 +367,7 @@ def main():
         for k, p in fig_refs.items():
             L.append(f'[{k}]: data:image/png;base64,{base64.b64encode(open(p, "rb").read()).decode()}\n')
 
+    os.makedirs(os.path.dirname(out_path), exist_ok=True)
     with open(out_path, 'w', encoding='utf-8') as f:
         f.write('\n'.join(L))
     print('md:', out_path)

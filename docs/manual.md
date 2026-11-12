@@ -506,22 +506,7 @@ python scripts/defect_models.py --export-unet OUT.onnx --weights state.pt --hw 4
 
 ### 결함 모델 학습 → 평가 → 미검·과검 비교 (`scripts/defect_train.sh`, `defect_eval.sh`, `compare_defect_models.py`, 2026-11-12)
 
-```bash
-# ① 학습 (현재 1순위 A 레시피: --pre, Dice 1.0, cls-pw 0.5, mask-ratio 2, 640, batch 16, 100 epoch) → 끝나면 ② 평가까지
-nohup scripts/defect_train.sh ~/jhw/data/SL_defects/p23_tile640_20261108/data.yaml cat4_y26s_640_fn_dice_<데이터>_<날짜> --device 0 > /dev/null 2>&1 &
-# ② 평가만 (이미 있는 모델·현장 ONNX·다른 구조): TAG 로 CSV 이름이 정해진다
-scripts/defect_eval.sh <TAG> RUNS/<run>/weights/best.pt --imgsz 640 [--tests "newtest oldtest val"] [--ultralytics DIR] [--limit N]
-# ③ 비교표·그림 md (첫 모델을 기준으로)
-python scripts/compare_defect_models.py "A=p23_20261108" "새 모델=<TAG>" --out ~/jhw/data/SL_defects/docs/defect_model_comparison_<주제>_<날짜>.md
-```
-
-- `defect_train.sh`: `--` 뒤 인자는 `train_defects.py` 에 그대로 붙어 레시피를 덮어쓴다. `--resume` 은 last.pt 에서 이어 가기, `--no-eval` 은 학습만. ultralytics 마지막 final_eval 의
-  half/float 오류로 종료 코드가 0 이 아니어도 best.pt 가 있으면 평가로 넘어간다. 로그 `runs/<NAME>.log`, 평가 TAG = NAME.
-- `defect_eval.sh`: test 마다 `eval_defects.py` 를 ① 4범주 ② `--agnostic` ③ `--rates-anyclass` 로 세 번 돌려 `runs/{eval,rates,eval_agn,rates_agn,rates_anyclass}_<test>_<TAG>.csv` 를 남긴다.
-  test 별칭 newtest(`p23_tile640_20261108/test`)·oldtest(`test_patch896_4cat_20261022`)·val, 또는 `이름=경로`.
-- `compare_defect_models.py`: 모델 인자 `표시 이름=TAG[:CSV model 이름]`. conf 요약, 같은 과검에서 미검(conf 스윕 보간), conf 스윕, 종류별 AP50·프레임 미검/과검/혼동 표와
-  미검-과검 곡선·막대 그림(PNG 는 `fig/`, md 에는 base64)을 만든다. 결론 절은 비워 두므로 사람이 채운다.
-- 실행 순서·데이터 준비까지 포함한 절차는 `~/jhw/data/SL_defects/docs/defect_train_eval_pipeline.md`.
+옵션·출력 파일·표 읽는 법은 별도 매뉴얼 `docs/defect_model_scripts.md`, 데이터 준비부터의 실행 순서는 `~/jhw/data/SL_defects/docs/defect_train_eval_pipeline.md`.
 
 ### 최종 검수 데이터셋으로 비교 모델 3종 일괄 학습 (`scripts/train_cat4_all.sh`, 2026-10-22)
 

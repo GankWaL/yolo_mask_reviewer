@@ -10,7 +10,7 @@
 #             oldtest = $OLDTEST (test_patch896_4cat_20261022, 10-21 기준 라벨, 896 패치)
 #             val     = $VALTEST (p23_tile640_20261108/val, best epoch 를 고른 셋이라 참고만)
 # --ultralytics DIR : ultralytics 사본이 필요한 모델(SLF-YOLO 등)이면 그 사본 경로를 PYTHONPATH 앞에 붙인다.
-# --limit N : 앞 N 장만 (돌아가는지 확인용. 결과 CSV 는 비교에 쓰지 않는다).
+# --limit N : 앞 N 장만 (돌아가는지 확인용). 결과 이름은 TAG_limitN 이 되어 실제 결과를 덮어쓰지 않는다.
 #
 # test 하나마다 eval_defects.py 를 세 번 돈다 (결과는 RUNS/ 에):
 #   ① 4범주            eval_<t>_<TAG>.csv  + rates_<t>_<TAG>.csv            (로그 eval_<t>_<TAG>.log)
@@ -40,6 +40,7 @@ VALTEST=${VALTEST:-$SLD/p23_tile640_20261108/val}
 export CUDA_DEVICE_ORDER=PCI_BUS_ID
 [ -n "$ULT" ] && export PYTHONPATH=$(readlink -f "$ULT")${PYTHONPATH:+:$PYTHONPATH}
 case $W in unet:*|qtseg:*) ;; *) [ -f "$W" ] || { echo "가중치 없음: $W"; exit 1; } ;; esac
+[ "$LIMIT" != 0 ] && TAG=${TAG}_limit$LIMIT
 mkdir -p "$RUNS"
 E="$PY $HERE/eval_defects.py"
 fail=0
@@ -48,7 +49,7 @@ for spec in $TESTS; do
     newtest) t=newtest; T=$NEWTEST ;;
     oldtest) t=oldtest; T=$OLDTEST ;;
     val) t=val; T=$VALTEST ;;
-    *=*) t=${spec%%=*}; T=${spec#*=} ;;
+    *=*) t=${spec%%=*}; T=${spec#*=}; T=${T/#\~/$HOME} ;;   # 따옴표 안 ~ 도 풀어 준다
     *) echo "모르는 test: $spec (newtest/oldtest/val 또는 이름=경로)"; exit 2 ;;
   esac
   [ -d "$T/images" ] || { echo "test 셋 없음: $T"; fail=1; continue; }
