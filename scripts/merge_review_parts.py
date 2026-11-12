@@ -1,0 +1,319 @@
+#!/usr/bin/env python3
+"""전수 검수 부분 폴더(split_review_parts.py 의 part*)의 검수 결과를 라벨 기준표에 맞춰 하나로 모은다.
+
+기준표: SL_defects/docs/label_criteria_20261106.md. 부분 폴더마다 labels/(검수 전)·labels_reviewed/(검수자 편집)·review_state.json 을 읽는다.
+라벨 수치는 원본 px (manifest w·h), 폴리곤 여유는 창 px (manifest width·height, 0.714 배) 로 계산한다.
+
+출력 (같은 창 이미지 하드링크)
+  OUT     : 판정 ok·reject 창. labels = 최종 라벨, manifest 에 status·train_exclude(ok 가 아니면 1)·edited 열, review_state.json, changes.csv.
+            ok 창에는 기준표 수치 규칙을 적용한다:
+              - 면적 < --min-area 삭제, 패턴 밖(폴리곤 안 w 최대 < --w-thresh, --raw 를 줄 때) 삭제
+              - spot: 길쭉함 ≥ 3 → scratch(두께 ≤ 18)/streak, 긴변 > 60 → streak
+              - scratch: 길쭉함 < 3 → spot(긴변 > 60 이면 streak), 두께 > 18 → streak
+              - 검수자가 다시 그리지 않은 waterstain·streak 폴리곤에 --margin 창 px 여유를 더한다 (검수자가 다시 그린 폭에 맞춤)
+            streak 은 눈으로 정하는 범주(경계선 돌기·찍힘, 무늬 없는 흐린 덩어리)가 있어 자동으로 바꾸지 않고 RECHECK 로 보낸다.
+  HOLD    : 판정 보류(pending, 판정 없음 = 툴에서 보류로 보임) 창. 부분 폴더의 labels/·labels_reviewed/·review_state 를 그대로 옮긴 검수 폴더 — 학습에서 뺀다.
+  RECHECK : OUT 의 ok 창 중 범주 확인이 필요한 창 (code = 확인 종류, 메모 = 위치·질문, 상태 보류). 고친 뒤 --apply-recheck 로 OUT 에 반영.
+              chk_streak_small : 길쭉하지 않고 긴변 ≤ 60 인 streak — 돌기·찍힘·흐린 덩어리면 streak, 또렷한 점이면 spot, 길쭉하고 가늘면 scratch
+              chk_ws_from_streak : 검수자가 streak → waterstain 으로 바꾼 것 — 고리·간섭무늬가 보이면 waterstain, 아니면 streak
+
+python scripts/merge_review_parts.py PARTS_DIR --parts part2 part3 --out OUT --hold HOLD --recheck RECHECK [--raw RAW_FRAMES] [--margin 1.5]
+python scripts/merge_review_parts.py --apply-recheck RECHECK --out OUT     # 재확인 결과(labels_reviewed·상태)를 OUT 에 반영
+"""
+import argparse
+import collections
+import json
+import os
+import shutil
+import sys
+from multiprocessing import Pool
+
+import cv2
+import numpy as np
+import yaml
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+sys.path.insert(0, os.path.dirname(HERE))
+from apply_label_criteria import metrics  # noqa: E402
+from mask_reviewer import maskops  # noqa: E402
+from split_by_category import NEW_NAMES, link_or_copy, read_csv, write_csv  # noqa: E402
+
+SPOT, WS, SC, ST = range(4)
+EPS, MIN_AREA_WIN = 0.7, 16.0  # 검수 툴 저장과 같은 폴리곤 단순화
+
+
+def read_labels(path):
+    out = []
+    if os.path.exists(path):
+        for ln in open(path):
+            p = ln.split()
+            if len(p) >= 7:
+                out.append((int(p[0]), np.array(p[1:], np.float32).reshape(-1, 2)))
+    return out
+
+
+def write_labels(path, insts):
+    with open(path, 'w') as f:
+        for c, q in insts:
+            f.write(f'{c} ' + ' '.join(f'{v:.6f}' for v in q.ravel()) + '\n')
+
+
+def masks(insts, W, H):
+    return [maskops.polygon_to_mask(q * [W, H], H, W) for _, q in insts]
+
+
+def best_iou(m, others):
+    best = 0.0
+    for o in others:
+        inter = np.count_nonzero(m & o)
+        if inter:
+            best = max(best, inter / np.count_nonzero(m | o))
+    return best
+
+
+def fix_class(c, k, a):
+    if c == SPOT:
+        if k['elong'] >= a.elong:
+            return SC if k['thick'] <= a.thick else ST
+        if k['maxside'] > a.big:
+            return ST
+    elif c == SC:
+        if k['elong'] < a.elong:
+            return ST if k['maxside'] > a.big else SPOT
+        if k['thick'] > a.thick:
+            return ST
+    return c
+
+
+def process(job):
+    """ok 창 하나: 기준 수치 적용 + 여유 + 재확인 표시. 반환 (stem, 최종 인스턴스, 변경 목록, 재확인 목록)."""
+    stem, r, orig, fin, edited, a = job
+    W, H = int(r['width']), int(r['height'])      # 창 px
+    w, h = int(r['w']), int(r['h'])               # 원본 px
+    wmap = None
+    if a.raw and fin:
+        im = cv2.imread(os.path.join(a.raw, r['frame'] + '.png'), cv2.IMREAD_GRAYSCALE)
+        if im is not None:
+            from preprocess_dataset import pattern_weight
+            x, y = int(r['x']), int(r['y'])
+            wmap = pattern_weight(im[y:y + h, x:x + w])[3]
+    # 검수자가 다시 그리지 않은 인스턴스: 원래 라벨의 툴 저장 왕복본과 IoU ≥ 0.95
+    if edited:
+        rt = []
+        for c, q in orig:
+            ln = maskops.mask_to_yolo_line(c, maskops.polygon_to_mask(q * [W, H], H, W), W, H, EPS, MIN_AREA_WIN)
+            if ln:
+                v = ln.split()
+                rt.append((int(v[0]), np.array(v[1:], np.float32).reshape(-1, 2)))
+        rt_m, fin_m = masks(rt, W, H), masks(fin, W, H)
+        org_m = masks(orig, W, H)
+    out, changes, checks = [], [], []
+    for i, (c, q) in enumerate(fin):
+        k = metrics(q * [w, h])
+        cx, cy = (q.mean(0) * [W, H]).round().astype(int)
+        base = dict(stem=stem, part=r['part'], inst=i, cls_from=NEW_NAMES[c], x=cx, y=cy,
+                    area=round(k['area'], 1), maxside=round(k['maxside'], 1), thick=round(k['thick'], 1), elong=round(k['elong'], 2))
+        if k['area'] < a.min_area:
+            changes.append(dict(base, action='delete_small', cls_to=''))
+            continue
+        if wmap is not None:
+            mk = maskops.polygon_to_mask(q * [w, h], h, w)
+            if mk.any() and float(wmap[mk].max()) < a.w_thresh:
+                changes.append(dict(base, action='delete_outside', cls_to=''))
+                continue
+        c2 = fix_class(c, k, a)
+        if c2 != c:
+            changes.append(dict(base, action='class', cls_to=NEW_NAMES[c2]))
+        untouched = (not edited) or best_iou(fin_m[i], [m for (cr, _), m in zip(rt, rt_m) if cr == c]) >= 0.95
+        if a.margin > 0 and c2 in (WS, ST) and untouched:
+            m = maskops.polygon_to_mask(q * [W, H], H, W)
+            d = cv2.distanceTransform((~m).astype(np.uint8), cv2.DIST_L2, 5)
+            ln = maskops.mask_to_yolo_line(c2, d <= a.margin, W, H, EPS, MIN_AREA_WIN)
+            if ln:
+                q = np.array(ln.split()[1:], np.float32).reshape(-1, 2)
+                changes.append(dict(base, action='margin', cls_to=NEW_NAMES[c2]))
+        if c2 == ST and k['elong'] < a.elong and k['maxside'] <= a.big:
+            checks.append(('chk_streak_small', f'streak 작음 ({cx},{cy}): 돌기·찍힘·흐린 덩어리=streak / 또렷한 점=spot'))
+        elif c2 == ST and k['elong'] >= a.elong and k['thick'] <= a.thick:
+            checks.append(('chk_streak_small', f'streak 가늘고 김 ({cx},{cy}): 돌기·찍힘=streak / 선=scratch'))
+        if edited and c2 == WS:
+            # 원래 streak 이던 자리를 waterstain 으로 바꾼 것
+            i_st = best_iou(fin_m[i], [m for (co, _), m in zip(orig, org_m) if co == ST])
+            i_ws = best_iou(fin_m[i], [m for (co, _), m in zip(orig, org_m) if co == WS])
+            if i_st >= 0.1 and i_st > i_ws:
+                checks.append(('chk_ws_from_streak', f'streak→waterstain ({cx},{cy}): 고리·간섭무늬=waterstain / 없으면 streak'))
+        out.append((c2, q))
+    return stem, out, changes, checks
+
+
+def save_yaml(src_yaml, dst_dir, **extra):
+    y = yaml.safe_load(open(src_yaml, encoding='utf-8'))
+    for k in ('part', 'parts', 'seed'):
+        y.pop(k, None)
+    y.update(path=dst_dir, **extra)
+    with open(os.path.join(dst_dir, 'dataset.yaml'), 'w', encoding='utf-8') as f:
+        yaml.safe_dump(y, f, allow_unicode=True, sort_keys=False)
+
+
+def dump_state(path, st):
+    json.dump(st, open(path, 'w', encoding='utf-8'), ensure_ascii=False, indent=1, sort_keys=True)
+
+
+def classes_of(insts):
+    return '+'.join(sorted({NEW_NAMES[c] for c, _ in insts}, key=NEW_NAMES.index))
+
+
+def merge(a):
+    root = os.path.abspath(os.path.expanduser(a.parts_dir))
+    out, hold, rchk = (os.path.abspath(os.path.expanduser(p)) for p in (a.out, a.hold, a.recheck))
+    for d in (out, hold, rchk):
+        if os.path.exists(d):
+            sys.exit(f'이미 있음: {d} (새 날짜 폴더로 만든다)')
+    fields, rows_all, jobs, st_all, kept = None, [], [], {}, {}
+    hold_rows = []
+    for p in a.parts:
+        pd = os.path.join(root, p)
+        f, rows = read_csv(os.path.join(pd, 'manifest.csv'))
+        fields = fields or f
+        st = json.load(open(os.path.join(pd, 'review_state.json'), encoding='utf-8'))
+        for r in rows:
+            s = r['stem']
+            status = st.get(s, {}).get('status', 'pending')
+            rp = os.path.join(pd, 'labels_reviewed', s + '.txt')
+            edited = os.path.exists(rp)
+            if status not in ('ok', 'reject'):
+                hold_rows.append((pd, r, st.get(s)))
+                continue
+            orig = read_labels(os.path.join(pd, 'labels', s + '.txt'))
+            fin = read_labels(rp) if edited else orig
+            r = dict(r, status=status, train_exclude=int(status != 'ok'), edited=int(edited))
+            rows_all.append((pd, r))
+            st_all[s] = st[s]
+            if status == 'ok':
+                jobs.append((s, r, orig, fin, edited, a))
+            else:
+                kept[s] = fin
+    changes, checks = [], collections.defaultdict(list)
+    with Pool(a.workers) as pool:
+        for s, insts, ch, ck in pool.imap_unordered(process, jobs, chunksize=4):
+            kept[s] = insts
+            changes += ch
+            if ck:
+                checks[s] = ck
+    # OUT
+    for sub in ('images', 'labels'):
+        os.makedirs(os.path.join(out, sub))
+    fo = [x for x in fields if x != 'part'] + ['part', 'status', 'train_exclude', 'edited']
+    rows_out = []
+    for pd, r in rows_all:
+        s = r['stem']
+        link_or_copy(os.path.join(pd, 'images', s + '.png'), os.path.join(out, 'images', s + '.png'))
+        write_labels(os.path.join(out, 'labels', s + '.txt'), kept[s])
+        r['n_inst'], r['classes'] = len(kept[s]), classes_of(kept[s])
+        rows_out.append(r)
+    write_csv(os.path.join(out, 'manifest.csv'), fo, rows_out)
+    dump_state(os.path.join(out, 'review_state.json'), st_all)
+    write_csv(os.path.join(out, 'changes.csv'),
+              ['stem', 'part', 'inst', 'action', 'cls_from', 'cls_to', 'x', 'y', 'area', 'maxside', 'thick', 'elong'],
+              sorted(changes, key=lambda d: (d['stem'], d['inst'])))
+    first = os.path.join(root, a.parts[0], 'dataset.yaml')
+    save_yaml(first, out, merged_parts=a.parts, criteria='SL_defects/docs/label_criteria_20261106.md', margin_win_px=a.margin,
+              note='status·train_exclude 는 manifest 와 review_state.json. reject(train_exclude=1)는 학습에서 뺀다.')
+    # HOLD
+    os.makedirs(os.path.join(hold, 'images'))
+    os.makedirs(os.path.join(hold, 'labels'))
+    hst = {}
+    for pd, r, e in hold_rows:
+        s = r['stem']
+        link_or_copy(os.path.join(pd, 'images', s + '.png'), os.path.join(hold, 'images', s + '.png'))
+        for sub in ('labels', 'labels_reviewed'):
+            sp = os.path.join(pd, sub, s + '.txt')
+            if os.path.exists(sp):
+                os.makedirs(os.path.join(hold, sub), exist_ok=True)
+                shutil.copy2(sp, os.path.join(hold, sub, s + '.txt'))
+        if e:
+            hst[s] = e
+    write_csv(os.path.join(hold, 'manifest.csv'), fields, [r for _, r, _ in hold_rows])
+    dump_state(os.path.join(hold, 'review_state.json'), hst)
+    save_yaml(first, hold, held_from=[os.path.join(root, p) for p in a.parts],
+              note='판정 보류·판정 없음 창. 학습에서 뺀다. 확인이 끝나면 부분 폴더처럼 merge_review_parts.py 로 모은다.')
+    # RECHECK
+    for sub in ('images', 'labels'):
+        os.makedirs(os.path.join(rchk, sub))
+    rst, rrows = {}, []
+    byst = {r['stem']: r for _, r in rows_all}
+    for s in sorted(checks):
+        link_or_copy(os.path.join(out, 'images', s + '.png'), os.path.join(rchk, 'images', s + '.png'))
+        shutil.copy2(os.path.join(out, 'labels', s + '.txt'), os.path.join(rchk, 'labels', s + '.txt'))
+        ck = checks[s]
+        rrows.append(dict(byst[s], code=ck[0][0]))
+        rst[s] = {'status': 'pending', 'note': ' | '.join(n for _, n in ck)}
+    write_csv(os.path.join(rchk, 'manifest.csv'), fo, rrows)
+    dump_state(os.path.join(rchk, 'review_state.json'), rst)
+    save_yaml(first, rchk, recheck_of=out, note='code = 확인 종류, 메모 = 위치(창 px)·질문. 고친 뒤 merge_review_parts.py --apply-recheck.')
+    # 요약
+    cnt = collections.Counter((r['part'], r['status']) for _, r in rows_all)
+    print(f'{out}: ' + ', '.join(f'part{p} {s} {n}' for (p, s), n in sorted(cnt.items())))
+    fin_cls = collections.Counter(NEW_NAMES[c] for s, insts in kept.items() if byst[s]['status'] == 'ok' for c, _ in insts)
+    print('  ok 창 최종 인스턴스:', dict(fin_cls))
+    print('  변경:', dict(collections.Counter((d['action'], d['cls_from'], d['cls_to']) for d in changes)))
+    print(f'{hold}: {len(hold_rows)} 창 (' + ', '.join(f'{k} {v}' for k, v in sorted(collections.Counter(
+        (r['part'], (e or {}).get('status', '없음')) for _, r, e in hold_rows).items())) + ')')
+    print(f'{rchk}: {len(checks)} 창, ' + str(dict(collections.Counter(k for v in checks.values() for k, _ in v))))
+
+
+def apply_recheck(a):
+    rchk, out = (os.path.abspath(os.path.expanduser(p)) for p in (a.apply_recheck, a.out))
+    rs = json.load(open(os.path.join(rchk, 'review_state.json'), encoding='utf-8'))
+    st = json.load(open(os.path.join(out, 'review_state.json'), encoding='utf-8'))
+    fields, rows = read_csv(os.path.join(out, 'manifest.csv'))
+    n = 0
+    rd = os.path.join(rchk, 'labels_reviewed')
+    for f in sorted(os.listdir(rd)) if os.path.isdir(rd) else []:
+        shutil.copy2(os.path.join(rd, f), os.path.join(out, 'labels', f))
+        n += 1
+    for r in rows:
+        s = r['stem']
+        e = rs.get(s)
+        if e is None:
+            continue
+        st.setdefault(s, {}).update({k: v for k, v in e.items() if k in ('status', 'updated', 'note')})
+        r['status'] = st[s].get('status', 'pending')
+        r['train_exclude'] = int(r['status'] != 'ok')
+        insts = read_labels(os.path.join(out, 'labels', s + '.txt'))
+        r['n_inst'], r['classes'] = len(insts), classes_of(insts)
+    write_csv(os.path.join(out, 'manifest.csv'), fields, rows)
+    dump_state(os.path.join(out, 'review_state.json'), st)
+    left = sum(1 for e in rs.values() if e.get('status', 'pending') == 'pending')
+    print(f'{out}: 라벨 {n} 파일 반영, 재확인 창 {len(rs)} 중 아직 보류 {left} (train_exclude=1)')
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument('parts_dir', nargs='?')
+    ap.add_argument('--parts', nargs='+', default=['part1', 'part2', 'part3'])
+    ap.add_argument('--out', required=True)
+    ap.add_argument('--hold')
+    ap.add_argument('--recheck')
+    ap.add_argument('--apply-recheck')
+    ap.add_argument('--raw', help='원본 프레임 폴더 (manifest frame.png). 주면 패턴 밖 라벨을 지운다')
+    ap.add_argument('--margin', type=float, default=1.5, help='다시 그리지 않은 waterstain·streak 에 더할 여유 (창 px)')
+    ap.add_argument('--elong', type=float, default=3.0)
+    ap.add_argument('--thick', type=float, default=18.0)
+    ap.add_argument('--big', type=float, default=60.0)
+    ap.add_argument('--min-area', type=float, default=30.0)
+    ap.add_argument('--w-thresh', type=float, default=0.1)
+    ap.add_argument('--workers', type=int, default=16)
+    a = ap.parse_args()
+    if a.raw:
+        a.raw = os.path.abspath(os.path.expanduser(a.raw))
+    if a.apply_recheck:
+        return apply_recheck(a)
+    if not (a.parts_dir and a.hold and a.recheck):
+        ap.error('PARTS_DIR, --hold, --recheck 가 필요하다')
+    merge(a)
+
+
+if __name__ == '__main__':
+    main()

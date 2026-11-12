@@ -361,6 +361,71 @@ python scripts/split_review_parts.py DS --apply OUT     # part*/labels_reviewed 
 
 2026-10-28 `SL_defects/review_fullwin_20261028_parts`: 창 데이터셋(`make_review_windows.py`) 8,459 창 / 7,974 프레임 → 3 × 약 2,820 창 (구성은 `SL_defects/README.md`).
 
+### 전수 검수 부분 폴더 결과를 기준표대로 모으기 (`scripts/merge_review_parts.py`, 2026-11-06)
+
+`split_review_parts.py` 의 part 폴더들(labels/·labels_reviewed/·review_state.json)을 결함 라벨 기준표(`SL_defects/docs/label_criteria_20261106.md`)에 맞춰 세 폴더로 모은다.
+`split_review_parts.py --apply` 와 달리 전체 폴더를 제자리 수정하지 않고 새 폴더를 만든다.
+
+| 출력 | 창 | 하는 일 |
+|---|---|---|
+| `--out` | 판정 ok·reject | manifest 에 `status`·`train_exclude`(ok 가 아니면 1)·`edited`. ok 창에 수치 규칙: 면적 30px² 미만·패턴 밖(`--raw` 원본 프레임으로 w 계산) 삭제, spot·scratch 재배정(길쭉함 3·두께 18·긴변 60, 원본 px), 검수자가 다시 그리지 않은 waterstain·streak 에 `--margin`(기본 1.5 창 px) 여유. 바뀐 것은 `changes.csv` |
+| `--hold` | 보류·판정 없음 (툴에서 보류로 보임) | 부분 폴더의 labels/·labels_reviewed/·review_state 를 그대로 옮긴 검수 폴더. 학습 제외 |
+| `--recheck` | out 의 ok 창 중 눈으로 정할 것 | `code` = `chk_streak_small`(길쭉하지 않고 작은 streak: 돌기·흐린 덩어리인지 또렷한 점인지) / `chk_ws_from_streak`(검수자가 streak→waterstain: 무늬가 보이는지), 메모 = 창 px 위치·질문, 상태 보류 |
+
+검수자가 다시 그렸는지는 원래 라벨을 툴 저장과 같은 방식(마스크 → 폴리곤, eps 0.7)으로 왕복한 것과 IoU ≥ 0.95 인지로 본다.
+streak 은 눈으로 정하는 범주(경계선 돌기·찍힘, 무늬 없는 흐린 덩어리)가 있어 수치로 바꾸지 않는다.
+
+```bash
+python scripts/merge_review_parts.py PARTS_DIR --parts part2 part3 --out OUT --hold HOLD --recheck RECHECK --raw RAW_FRAMES
+python scripts/merge_review_parts.py --apply-recheck RECHECK --out OUT   # 재확인 labels_reviewed·상태를 OUT 에 반영, train_exclude 갱신
+```
+
+2026-11-06 `SL_defects/review_fullwin_20261028_parts` part2·part3 → `review_fullwin_20261028_{p23,hold,recheck}_20261106` (수치는 `SL_defects/README.md`).
+
+### 전수 검수 창 → 학습·평가용 타일 데이터셋 (`scripts/make_window_tiles.py`, 2026-11-08)
+
+`merge_review_parts.py` 의 통합 폴더에서 판정 ok(train_exclude=0) 창만 골라 YOLO-seg 타일 데이터셋을 만든다.
+창 이미지는 v5 전처리본이지만 모델은 전처리 층(`train_defects.py --pre`)이 원본을 받으므로, 원본 프레임의 창(manifest `frame,x,y,w,h`)을 창 크기(`width,height`, 0.714 배)로 줄여 쓴다.
+
+| 단계 | 내용 |
+|---|---|
+| 자르기 | 원본 창 → INTER_AREA 로 창 크기 → `--tile`(640) × `--tile`, `--stride`(320). 창이 타일보다 작으면 0 으로 채움. 640 타일 = 896 패치를 640 으로 줄인 것과 같은 배율 |
+| 남기기 | 라벨이 있거나 패턴(v5 w ≥ 0.5) 비율 ≥ `--min-pattern`(0.1) 인 타일 |
+| 라벨 | 창 마스크를 타일로 잘라 다시 폴리곤으로 (잘린 조각 < `--min-frag` 4 창 px² 은 버림) |
+| 분할 | 프레임 단위: `--test-frames` 목록 → test, `--val-manifest` 의 frame → val, 나머지 → train |
+| `--drop-spot PART:AREA` | 그 part 의 spot 중 원본 면적 < AREA px² 를 train·val 에서 뺌 (test 는 그대로, 비교 실험용) |
+
+출력은 `OUT/{train,val,test}/{images,labels,manifest.csv,dataset.yaml}` + 학습용 `OUT/data.yaml`. 타일 이름은 `<창>_t<x>_<y>`, manifest 에 window·frame·part·tx·ty·classes·pattern.
+이미지는 새로 쓰는 파일이다(임시 파일 → `os.replace`). 평가는 `eval_defects.py OUT/test ... --imgsz 640 --rates` (manifest `frame` 열로 프레임 단위 미검·과검).
+
+```bash
+python scripts/make_window_tiles.py MERGED --raw RAW_FRAMES --out OUT --test-frames test_frames.txt --val-manifest VALID/manifest.csv [--drop-spot 3:60]
+```
+
+2026-11-08 `review_fullwin_20261028_p23_20261106` → `SL_defects/p23_tile640_20261108`(+ `_drop3spot60_`), 학습·비교는 `SL_defects/docs/defect_model_comparison_p23_20261108.md`.
+
+### 전수 검수 창 → 현장 구형 모델 입력(rov 896 패치) 데이터셋 (`scripts/make_window_patches.py`, 2026-11-09)
+
+`make_window_tiles.py` 와 같은 통합 폴더·분할로, 현장 rov 결함 검출기(`segment_model.onnx`, 입력 1×3×448×448)가 실제로 받는 **896 패치**를 만든다.
+형식은 옛 학습셋 `train_896_260601` 과 같다 (896×896 3채널 PNG, `images/{split}`·`labels/{split}`). 학습은 `imgsz 448`.
+
+| 단계 | 내용 |
+|---|---|
+| 라벨 | 판정 ok 창의 라벨(창 정규화)을 원본 프레임 좌표로 되돌려 프레임 단위로 모음. ok 창이 둘 이상이면 클래스별 합집합 → 연결성분 |
+| 패치 위치 | `make_defect_patches.py` 와 같음: 마스킹 모델(rov 재현) → 패턴 인스턴스 bbox±`--mask-margin`(30) 을 `--window`(896)·`--stride`(448) 로 타일링, 마스크 비율 ≥ `--tolerance`(0.1). 마스킹 실패 + 라벨 있음이면 라벨 합집합으로 |
+| 버리기 | 같은 프레임의 ok 가 아닌 창(reject, `--hold` manifest 의 보류)과 조금이라도 겹치는 패치 |
+| 이미지 | 원본 프레임에서 리샘플 없이 자름, `--channels 3`(기본)이면 흑백을 3채널로 복제. 새 파일(임시 파일 → `os.replace`) |
+| 분할 | 프레임 단위, `make_window_tiles.py` 와 같은 규칙 (`--test-frames` → test, `--val-manifest` → val, 나머지 train) |
+
+출력: `OUT/images/{train,val,test}`, `OUT/labels/{train,val,test}`, `OUT/manifest.csv`(split·frame·windows·x·y·mask_src·mask_cov·classes), `OUT/frames.csv`(프레임별 패치 수·버린 패치·못 들어간 인스턴스), `OUT/data.yaml`.
+
+```bash
+python scripts/make_window_patches.py MERGED --raw RAW_FRAMES --out OUT --test-frames test_frames.txt \
+    --val-manifest VALID/manifest.csv --hold HOLD/manifest.csv
+```
+
+2026-11-09 `review_fullwin_20261028_p23_20261106` → `SL_defects/p23_patch896_20261109` (수치는 `SL_defects/README.md`).
+
 ### 패치 라벨 데이터셋 → 프레임 패턴 창(운영 입력 그대로) 검수 데이터셋 (`scripts/make_review_windows.py`, 2026-10-28)
 
 패치(896) 단위 검수 데이터셋을 **"창 한 번에 추론" 모델 입력과 같은 단위**로 다시 만든다: 프레임 → 마스킹 모델(`make_defect_patches.Masker`) → 패턴 인스턴스 bbox±margin 을 align 배수 창으로
@@ -438,6 +503,25 @@ python scripts/defect_models.py --export-unet OUT.onnx --weights state.pt --hw 4
   bbox 는 셀 단위(±4px, 반 셀 여유를 더함), 전파 100회 = 1/4 해상도에서 지름 400px(448 기준)까지. 896 입력이면 `iters` 를 200 으로. 후처리 GPU 시간은 이 PC 에서 1 ms/장.
 - rov `detection.yaml`: `detection_output_name: outputs`, `proto_output_name: proto`, `seg_channels 32`, `seg_h/w = H/4`, 클래스 수 = nc(4범주). 출력 이름은 YOLO 내보내기(output0/output1)와 다르니 yaml 에서 맞춘다.
 - 사전학습 이식: Segment 헤드의 nc 가 다른 텐서만 제외되고 나머지는 모두 옮겨진다(실행 시 개수 출력).
+
+### 결함 모델 학습 → 평가 → 미검·과검 비교 (`scripts/defect_train.sh`, `defect_eval.sh`, `compare_defect_models.py`, 2026-11-12)
+
+```bash
+# ① 학습 (현재 1순위 A 레시피: --pre, Dice 1.0, cls-pw 0.5, mask-ratio 2, 640, batch 16, 100 epoch) → 끝나면 ② 평가까지
+nohup scripts/defect_train.sh ~/jhw/data/SL_defects/p23_tile640_20261108/data.yaml cat4_y26s_640_fn_dice_<데이터>_<날짜> --device 0 > /dev/null 2>&1 &
+# ② 평가만 (이미 있는 모델·현장 ONNX·다른 구조): TAG 로 CSV 이름이 정해진다
+scripts/defect_eval.sh <TAG> RUNS/<run>/weights/best.pt --imgsz 640 [--tests "newtest oldtest val"] [--ultralytics DIR] [--limit N]
+# ③ 비교표·그림 md (첫 모델을 기준으로)
+python scripts/compare_defect_models.py "A=p23_20261108" "새 모델=<TAG>" --out ~/jhw/data/SL_defects/docs/defect_model_comparison_<주제>_<날짜>.md
+```
+
+- `defect_train.sh`: `--` 뒤 인자는 `train_defects.py` 에 그대로 붙어 레시피를 덮어쓴다. `--resume` 은 last.pt 에서 이어 가기, `--no-eval` 은 학습만. ultralytics 마지막 final_eval 의
+  half/float 오류로 종료 코드가 0 이 아니어도 best.pt 가 있으면 평가로 넘어간다. 로그 `runs/<NAME>.log`, 평가 TAG = NAME.
+- `defect_eval.sh`: test 마다 `eval_defects.py` 를 ① 4범주 ② `--agnostic` ③ `--rates-anyclass` 로 세 번 돌려 `runs/{eval,rates,eval_agn,rates_agn,rates_anyclass}_<test>_<TAG>.csv` 를 남긴다.
+  test 별칭 newtest(`p23_tile640_20261108/test`)·oldtest(`test_patch896_4cat_20261022`)·val, 또는 `이름=경로`.
+- `compare_defect_models.py`: 모델 인자 `표시 이름=TAG[:CSV model 이름]`. conf 요약, 같은 과검에서 미검(conf 스윕 보간), conf 스윕, 종류별 AP50·프레임 미검/과검/혼동 표와
+  미검-과검 곡선·막대 그림(PNG 는 `fig/`, md 에는 base64)을 만든다. 결론 절은 비워 두므로 사람이 채운다.
+- 실행 순서·데이터 준비까지 포함한 절차는 `~/jhw/data/SL_defects/docs/defect_train_eval_pipeline.md`.
 
 ### 최종 검수 데이터셋으로 비교 모델 3종 일괄 학습 (`scripts/train_cat4_all.sh`, 2026-10-22)
 

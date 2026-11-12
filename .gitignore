@@ -6,3 +6,6 @@ runs/
 .thumb_cache/
 .sam2_cache/
 .pytest_cache/
+
+# 로컬 전용 프로젝트 규칙 (IP 등 내부 정보 포함, 원격에 올리지 않음)
+docs/CLAUDE.md
