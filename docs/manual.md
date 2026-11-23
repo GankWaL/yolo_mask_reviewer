@@ -208,6 +208,43 @@ python scripts/add_exemplars_to_review.py ~/jhw/data/SL/yolo26_dataset/recheck_h
 코드·판정·대표·자동 라벨 메타를 state 에 유지, `aux/` 복사, manifest 에 source·code·status·label_src·has_holes. 같은 stem 이
 여러 SRC 에 있으면 앞의 SRC 가 이기고 `--prefix` 면 SRC 이름을 붙여 모두 남긴다. YOLO 폴더(images/<split>)도 SRC 로 받는다.
 
+### rov 인식기 기록 → 검수 데이터셋 (`scripts/import_rov_record.py`, 2026-11-12)
+
+rov vision_tasker 가 남기는 인식기 기록(`build/record/recognizer` 의 `rgb/<stem>.png` 원본 프레임 + `meta/<stem>.yaml`)을 제품코드 325 클래스 검수 데이터셋으로 만든다.
+기록을 이 PC 로 복사한 뒤 돌린다 (hub 도커 로그 `docker logs -t <hub 컨테이너>` 도 함께 받으면 피킹 실패 물체를 표시한다).
+
+```
+CUDA_DEVICE_ORDER=PCI_BUS_ID python scripts/import_rov_record.py RECORD_DIR --out OUT [--hub-log HUB.log] [--roi X Y W H] [--append]
+```
+
+- 이미지: `--roi`(기본 사무실 인식기 `segment_yolo.yaml` 의 crop_rect 668 245 576 577) 로 자른 크롭. 런타임 crop_rect 가 다르면 맞춰 준다.
+- 마스크: `--seg-model`(기본 `yolo26s_best_20261016_aug`, imgsz 1024) 검출, none 검출은 none. 구멍 유지.
+- 코드: rov 가 정상(state 0)으로 낸 코드가 프레임 코드다. 인식 실패 프레임(state ≠ 0)은 rov 분류기 1순위(`raw_class_name`) > `--code-model` > 가장 흔한 rov 코드 순으로 추정하고
+  review_state 메모에 `코드 추정 — 확인 필요` 를 남긴다. 검수자가 `제품코드 변경…` → `클래스 → 제품코드` 로 확정한다.
+- manifest 의 `rov_category`: ok · rec_signature_mismatch(219023) · rec_novel(211120) · hub_pick_failed · hub_yaw_skip. 전부 보류로 들어간다.
+- 같은 기록 폴더에 새 프레임이 쌓이면 `--append` 로 없는 stem 만 더한다.
+- rov 는 결과를 낸 프레임만 기록하므로 검출 자체를 놓친 프레임은 들어오지 않는다.
+
+검수가 끝나면 `scripts/make_office_trainval.py` 로 확정 프레임을 학습·검증 폴더로 나눈다. 같은 물체가 연이어 찍히므로 검증은
+`--val-blocks <PC>:<YYYYMMDD_HH>` 로 고른 촬영 묶음을 통째로 뗀다. 라벨 규칙은 `cap_per_code.py` 와 같다 (가장자리 작은 제품 none, 검증은 같은 코드 중복 제거).
+결과 폴더의 `sort5_combined.yaml` 은 기존 학습(`train_class159/sort5`) + 사무실 train, 고정 검증(`valid_class163/sort5`) + 사무실 val 을 묶은 학습용 yaml 이다.
+
+```
+python scripts/make_office_trainval.py REVIEW_DS --out ~/jhw/data/SL/yolo26_dataset/office_rov_<날짜> --val-blocks 195:20261112_12 201:20261112_16 ...
+```
+
+특정 제품코드의 학습 프레임을 다른 검수 데이터셋의 프레임으로 바꿀 때는 `scripts/replace_codes_in_train.py` 를 쓴다 (2026-11-12, MQ4 HSG 4종 교체).
+`--base` 5클래스 학습 폴더들에서 `--codes` 프레임을 빼고, `--add-ds` 의 같은 코드 프레임을 코드당 `--cap`(60) 장 외형 다양성(DINO) 으로 골라 넣는다.
+결과는 이미지 경로 목록 `train_list.txt` 와 그것을 train 으로 쓰는 `sort5_combined.yaml`, 상한에서 빠진 프레임 `heldout/`(추가 평가용)이다.
+기본은 확정(ok) 프레임만, `--allow-pending` 이면 보류도 넣는다.
+
+```
+python scripts/replace_codes_in_train.py --codes 10H231000NT9 10H232000NT9 10H241000NT9 10H242000NT9 \
+    --add-ds ~/jhw/data/SL/mq4_hsg_review_20261111 --allow-pending --out ~/jhw/data/SL/yolo26_dataset/mq4_hsg_60_20261112 \
+    --base ~/jhw/data/SL/yolo26_dataset/{train_class159,office_rov_20261112}/sort5 \
+    --val ~/jhw/data/SL/yolo26_dataset/{valid_class163,office_rov_20261112}/sort5/images/val
+```
+
 ### 클래스 인덱스 마스크(결함 라벨링 도구) → 검수 데이터셋 (`scripts/import_mask_dataset.py`, 2026-10-16)
 
 Workspace 라벨링 도구(`Workspace/AI/labeling_tool`)가 만든 결함 데이터(`images/` + `masks/<stem>.png`, 픽셀값 v = 클래스 v-1)를
@@ -361,22 +398,27 @@ python scripts/split_review_parts.py DS --apply OUT     # part*/labels_reviewed 
 
 2026-10-28 `SL_defects/review_fullwin_20261028_parts`: 창 데이터셋(`make_review_windows.py`) 8,459 창 / 7,974 프레임 → 3 × 약 2,820 창 (구성은 `SL_defects/README.md`).
 
-### 전수 검수 부분 폴더 결과를 기준표대로 모으기 (`scripts/merge_review_parts.py`, 2026-11-06)
+### 전수 검수 부분 폴더 결과를 기준표대로 모으기 (`scripts/merge_review_parts.py`, 2026-11-06, 기준표 11-23 판 반영)
 
-`split_review_parts.py` 의 part 폴더들(labels/·labels_reviewed/·review_state.json)을 결함 라벨 기준표(`SL_defects/docs/label_criteria_20261106.md`)에 맞춰 세 폴더로 모은다.
+`split_review_parts.py` 의 part 폴더들(labels/·labels_reviewed/·review_state.json)을 결함 라벨 기준표(`SL_defects/docs/label_criteria_20261123.md`)에 맞춰 세 폴더로 모은다.
 `split_review_parts.py --apply` 와 달리 전체 폴더를 제자리 수정하지 않고 새 폴더를 만든다.
 
 | 출력 | 창 | 하는 일 |
 |---|---|---|
-| `--out` | 판정 ok·reject | manifest 에 `status`·`train_exclude`(ok 가 아니면 1)·`edited`. ok 창에 수치 규칙: 면적 30px² 미만·패턴 밖(`--raw` 원본 프레임으로 w 계산) 삭제, spot·scratch 재배정(길쭉함 3·두께 18·긴변 60, 원본 px), 검수자가 다시 그리지 않은 waterstain·streak 에 `--margin`(기본 1.5 창 px) 여유. 바뀐 것은 `changes.csv` |
+| `--out` | 판정 ok·reject | manifest 에 `status`·`train_exclude`(ok 가 아니면 1)·`edited`. ok 창에 수치 규칙: 면적 30px² 미만·패턴 밖(`--raw` 원본 프레임으로 w 계산) 삭제, 긴변 `--ws-min`(기본 20px, 원본 px) 미만 waterstain 은 spot 으로 보고 재배정, spot·scratch 재배정(길쭉함 3·두께 18·긴변 60, 원본 px), 검수자가 다시 그리지 않은 waterstain·streak 에 `--margin`(기본 1.5 창 px) 여유. 바뀐 것은 `changes.csv` |
 | `--hold` | 보류·판정 없음 (툴에서 보류로 보임) | 부분 폴더의 labels/·labels_reviewed/·review_state 를 그대로 옮긴 검수 폴더. 학습 제외 |
-| `--recheck` | out 의 ok 창 중 눈으로 정할 것 | `code` = `chk_streak_small`(길쭉하지 않고 작은 streak: 돌기·흐린 덩어리인지 또렷한 점인지) / `chk_ws_from_streak`(검수자가 streak→waterstain: 무늬가 보이는지), 메모 = 창 px 위치·질문, 상태 보류 |
+| `--recheck` | out 의 ok 창 중 눈으로 정할 것 | `code` = `chk_streak_small`(길쭉하지 않고 긴변 60px 이하인 streak: 경계선 위·흐린 덩어리인지, 무늬가 보이는 waterstain 인지, 또렷한 점인지 / 길쭉하고 가는 streak: 경계선 위인지 scratch 인지) / `chk_ws_from_streak`(검수자가 streak→waterstain: 경계선 위인지, 아니면 무늬가 보이는지) / `chk_edge`(streak 이 아닌데 밝은 경계선에 닿은 것: 기준표 §2.1 의 경계선 위인지 — 선 모양이 바뀌었거나 선을 따라 붙어 이어짐, 가로지르는 긁힘은 제외; `--raw` 를 줄 때만, `chk_ws_from_streak` 로 이미 묻는 인스턴스는 제외), 메모 = 창 px 위치·질문, 상태 보류. 한 창에 여러 종류면 `code` 는 첫 번째 것 |
 
 검수자가 다시 그렸는지는 원래 라벨을 툴 저장과 같은 방식(마스크 → 폴리곤, eps 0.7)으로 왕복한 것과 IoU ≥ 0.95 인지로 본다.
-streak 은 눈으로 정하는 범주(경계선 돌기·찍힘, 무늬 없는 흐린 덩어리)가 있어 수치로 바꾸지 않는다.
+streak 은 눈으로 정하는 범주(경계선 위 결함, 무늬 없는 흐린 덩어리)가 있어 수치로 바꾸지 않는다.
+무늬 판정 하한(`--ws-min`)은 여유를 더하기 전 폴리곤의 긴변으로 잰다. 통합본 라벨에 나중에 적용하면 여유만큼 긴변이 늘어 결과가 달라진다.
+`chk_edge` 후보는 `scripts/defect_edge_line.py` 가 고른다 — 원본 창에서 긴 밝은 능선을 찾아 폴리곤이 닿았는지 본다 (창당 약 0.5초). 후보를 고를 뿐 범주를 바꾸지 않는다.
+`--raw` 를 줬는데 원본 프레임을 못 읽은 창은 패턴 밖 삭제와 `chk_edge` 를 건너뛰고 끝에 경고로 창 수를 알린다.
+재확인에서 고친 라벨은 `--apply-recheck` 때 수치 규칙·여유를 다시 적용하지 않고 그대로 들어간다.
+**재확인 폴더를 검수하기 전에는 `--apply-recheck` 를 돌리지 않는다** — 보류로 남은 재확인 창이 전부 `train_exclude=1` 이 된다.
 
 ```bash
-python scripts/merge_review_parts.py PARTS_DIR --parts part2 part3 --out OUT --hold HOLD --recheck RECHECK --raw RAW_FRAMES
+python scripts/merge_review_parts.py PARTS_DIR --parts part2 part3 --out OUT --hold HOLD --recheck RECHECK --raw RAW_FRAMES [--ws-min 20]
 python scripts/merge_review_parts.py --apply-recheck RECHECK --out OUT   # 재확인 labels_reviewed·상태를 OUT 에 반영, train_exclude 갱신
 ```
 

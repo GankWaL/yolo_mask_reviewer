@@ -1,23 +1,28 @@
 #!/usr/bin/env python3
 """전수 검수 부분 폴더(split_review_parts.py 의 part*)의 검수 결과를 라벨 기준표에 맞춰 하나로 모은다.
 
-기준표: SL_defects/docs/label_criteria_20261106.md. 부분 폴더마다 labels/(검수 전)·labels_reviewed/(검수자 편집)·review_state.json 을 읽는다.
+기준표: SL_defects/docs/label_criteria_20261123.md. 부분 폴더마다 labels/(검수 전)·labels_reviewed/(검수자 편집)·review_state.json 을 읽는다.
 라벨 수치는 원본 px (manifest w·h), 폴리곤 여유는 창 px (manifest width·height, 0.714 배) 로 계산한다.
 
 출력 (같은 창 이미지 하드링크)
   OUT     : 판정 ok·reject 창. labels = 최종 라벨, manifest 에 status·train_exclude(ok 가 아니면 1)·edited 열, review_state.json, changes.csv.
             ok 창에는 기준표 수치 규칙을 적용한다:
               - 면적 < --min-area 삭제, 패턴 밖(폴리곤 안 w 최대 < --w-thresh, --raw 를 줄 때) 삭제
+              - waterstain: 긴변 < --ws-min 이면 무늬 판정을 하지 않고 spot 으로 보고 아래 수치 규칙을 적용 (여유를 더하기 전 폴리곤으로 잰다)
               - spot: 길쭉함 ≥ 3 → scratch(두께 ≤ 18)/streak, 긴변 > 60 → streak
               - scratch: 길쭉함 < 3 → spot(긴변 > 60 이면 streak), 두께 > 18 → streak
               - 검수자가 다시 그리지 않은 waterstain·streak 폴리곤에 --margin 창 px 여유를 더한다 (검수자가 다시 그린 폭에 맞춤)
-            streak 은 눈으로 정하는 범주(경계선 돌기·찍힘, 무늬 없는 흐린 덩어리)가 있어 자동으로 바꾸지 않고 RECHECK 로 보낸다.
+            streak 은 눈으로 정하는 범주(경계선 위 결함, 무늬 없는 흐린 덩어리)가 있어 자동으로 바꾸지 않고, 작거나 가늘고 긴 것만 RECHECK 로 보낸다.
   HOLD    : 판정 보류(pending, 판정 없음 = 툴에서 보류로 보임) 창. 부분 폴더의 labels/·labels_reviewed/·review_state 를 그대로 옮긴 검수 폴더 — 학습에서 뺀다.
   RECHECK : OUT 의 ok 창 중 범주 확인이 필요한 창 (code = 확인 종류, 메모 = 위치·질문, 상태 보류). 고친 뒤 --apply-recheck 로 OUT 에 반영.
-              chk_streak_small : 길쭉하지 않고 긴변 ≤ 60 인 streak — 돌기·찍힘·흐린 덩어리면 streak, 또렷한 점이면 spot, 길쭉하고 가늘면 scratch
-              chk_ws_from_streak : 검수자가 streak → waterstain 으로 바꾼 것 — 고리·간섭무늬가 보이면 waterstain, 아니면 streak
+              chk_streak_small : 길쭉하지 않고 긴변 ≤ 60 인 streak — 경계선 위·흐린 덩어리면 streak, 20px 이상이고 무늬가 보이면 waterstain, 또렷한 점이면 spot
+                                 길쭉하고 가는 streak — 경계선 위(기준표 §2.1)면 streak, 그 밖의 가는 선이면 scratch
+              chk_ws_from_streak : 검수자가 streak → waterstain 으로 바꾼 것 — 경계선 위면 streak, 아니고 고리·간섭무늬가 보이면 waterstain,
+                                 무늬 없는 흐린 덩어리면 streak, 그 밖은 수치 규칙
+              chk_edge : streak 이 아닌데 밝은 경계선에 닿은 것 (--raw 를 줄 때, defect_edge_line.py) — 경계선 위(기준표 §2.1)면 streak, 아니면 그대로
+                         (chk_ws_from_streak 로 이미 묻는 인스턴스에는 붙이지 않는다)
 
-python scripts/merge_review_parts.py PARTS_DIR --parts part2 part3 --out OUT --hold HOLD --recheck RECHECK [--raw RAW_FRAMES] [--margin 1.5]
+python scripts/merge_review_parts.py PARTS_DIR --parts part2 part3 --out OUT --hold HOLD --recheck RECHECK [--raw RAW_FRAMES] [--margin 1.5] [--ws-min 20]
 python scripts/merge_review_parts.py --apply-recheck RECHECK --out OUT     # 재확인 결과(labels_reviewed·상태)를 OUT 에 반영
 """
 import argparse
@@ -73,6 +78,8 @@ def best_iou(m, others):
 
 
 def fix_class(c, k, a):
+    if c == WS and k['maxside'] < a.ws_min:
+        c = SPOT  # 무늬 판정 하한 미만 — spot 으로 보고 수치 규칙을 적용
     if c == SPOT:
         if k['elong'] >= a.elong:
             return SC if k['thick'] <= a.thick else ST
@@ -87,17 +94,20 @@ def fix_class(c, k, a):
 
 
 def process(job):
-    """ok 창 하나: 기준 수치 적용 + 여유 + 재확인 표시. 반환 (stem, 최종 인스턴스, 변경 목록, 재확인 목록)."""
+    """ok 창 하나: 기준 수치 적용 + 여유 + 재확인 표시. 반환 (stem, 최종 인스턴스, 변경 목록, 재확인 목록, 원본 프레임을 못 읽었는지)."""
     stem, r, orig, fin, edited, a = job
+    cv2.setNumThreads(1)  # 작업자마다 OpenCV 내부 스레드가 겹치지 않게
     W, H = int(r['width']), int(r['height'])      # 창 px
     w, h = int(r['w']), int(r['h'])               # 원본 px
-    wmap = None
+    wmap = maps = None
     if a.raw and fin:
         im = cv2.imread(os.path.join(a.raw, r['frame'] + '.png'), cv2.IMREAD_GRAYSCALE)
         if im is not None:
-            from preprocess_dataset import pattern_weight
+            from defect_edge_line import on_edge_line, window_maps
             x, y = int(r['x']), int(r['y'])
-            wmap = pattern_weight(im[y:y + h, x:x + w])[3]
+            maps = window_maps(im[y:y + h, x:x + w])
+            wmap = maps['w']
+    no_raw = bool(a.raw and fin and maps is None)
     # 검수자가 다시 그리지 않은 인스턴스: 원래 라벨의 툴 저장 왕복본과 IoU ≥ 0.95
     if edited:
         rt = []
@@ -110,6 +120,7 @@ def process(job):
         org_m = masks(orig, W, H)
     out, changes, checks = [], [], []
     for i, (c, q) in enumerate(fin):
+        q0 = q  # 여유를 더하기 전 폴리곤
         k = metrics(q * [w, h])
         cx, cy = (q.mean(0) * [W, H]).round().astype(int)
         base = dict(stem=stem, part=r['part'], inst=i, cls_from=NEW_NAMES[c], x=cx, y=cy,
@@ -134,17 +145,22 @@ def process(job):
                 q = np.array(ln.split()[1:], np.float32).reshape(-1, 2)
                 changes.append(dict(base, action='margin', cls_to=NEW_NAMES[c2]))
         if c2 == ST and k['elong'] < a.elong and k['maxside'] <= a.big:
-            checks.append(('chk_streak_small', f'streak 작음 ({cx},{cy}): 돌기·찍힘·흐린 덩어리=streak / 또렷한 점=spot'))
+            checks.append(('chk_streak_small', f'streak 작음 ({cx},{cy}): 경계선 위·흐린 덩어리=streak / 20px 이상이고 무늬 보임=waterstain / 또렷한 점=spot'))
         elif c2 == ST and k['elong'] >= a.elong and k['thick'] <= a.thick:
-            checks.append(('chk_streak_small', f'streak 가늘고 김 ({cx},{cy}): 돌기·찍힘=streak / 선=scratch'))
+            checks.append(('chk_streak_small', f'streak 가늘고 김 ({cx},{cy}): 경계선 위(선 모양 바뀜·선을 따라 붙음, 가로지르는 긁힘 제외)=streak / 그 밖의 가는 선=scratch'))
+        from_st = False
         if edited and c2 == WS:
             # 원래 streak 이던 자리를 waterstain 으로 바꾼 것
             i_st = best_iou(fin_m[i], [m for (co, _), m in zip(orig, org_m) if co == ST])
             i_ws = best_iou(fin_m[i], [m for (co, _), m in zip(orig, org_m) if co == WS])
-            if i_st >= 0.1 and i_st > i_ws:
-                checks.append(('chk_ws_from_streak', f'streak→waterstain ({cx},{cy}): 고리·간섭무늬=waterstain / 없으면 streak'))
+            from_st = i_st >= 0.1 and i_st > i_ws
+            if from_st:
+                checks.append(('chk_ws_from_streak', f'streak→waterstain ({cx},{cy}): 경계선 위=streak / 아니고 고리·간섭무늬 보임=waterstain / '
+                                                     '무늬 없는 흐린 덩어리=streak / 그 밖은 수치 규칙'))
+        if maps is not None and c2 != ST and not from_st and on_edge_line(maps, q0 * [w, h]):
+            checks.append(('chk_edge', f'{NEW_NAMES[c2]} 경계선 후보 ({cx},{cy}): 경계선 위(선 모양 바뀜·선을 따라 붙음, 가로지르는 긁힘 제외)=streak / 아니면 그대로'))
         out.append((c2, q))
-    return stem, out, changes, checks
+    return stem, out, changes, checks, no_raw
 
 
 def save_yaml(src_yaml, dst_dir, **extra):
@@ -194,13 +210,15 @@ def merge(a):
                 jobs.append((s, r, orig, fin, edited, a))
             else:
                 kept[s] = fin
-    changes, checks = [], collections.defaultdict(list)
+    changes, checks, no_raw = [], collections.defaultdict(list), []
     with Pool(a.workers) as pool:
-        for s, insts, ch, ck in pool.imap_unordered(process, jobs, chunksize=4):
+        for s, insts, ch, ck, nr in pool.imap_unordered(process, jobs, chunksize=4):
             kept[s] = insts
             changes += ch
             if ck:
                 checks[s] = ck
+            if nr:
+                no_raw.append(s)
     # OUT
     for sub in ('images', 'labels'):
         os.makedirs(os.path.join(out, sub))
@@ -218,7 +236,7 @@ def merge(a):
               ['stem', 'part', 'inst', 'action', 'cls_from', 'cls_to', 'x', 'y', 'area', 'maxside', 'thick', 'elong'],
               sorted(changes, key=lambda d: (d['stem'], d['inst'])))
     first = os.path.join(root, a.parts[0], 'dataset.yaml')
-    save_yaml(first, out, merged_parts=a.parts, criteria='SL_defects/docs/label_criteria_20261106.md', margin_win_px=a.margin,
+    save_yaml(first, out, merged_parts=a.parts, criteria='SL_defects/docs/label_criteria_20261123.md', margin_win_px=a.margin, ws_min_px=a.ws_min,
               note='status·train_exclude 는 manifest 와 review_state.json. reject(train_exclude=1)는 학습에서 뺀다.')
     # HOLD
     os.makedirs(os.path.join(hold, 'images'))
@@ -261,6 +279,8 @@ def merge(a):
     print(f'{hold}: {len(hold_rows)} 창 (' + ', '.join(f'{k} {v}' for k, v in sorted(collections.Counter(
         (r['part'], (e or {}).get('status', '없음')) for _, r, e in hold_rows).items())) + ')')
     print(f'{rchk}: {len(checks)} 창, ' + str(dict(collections.Counter(k for v in checks.values() for k, _ in v))))
+    if no_raw:
+        print(f'경고: 원본 프레임을 못 읽은 창 {len(no_raw)}개 — 패턴 밖 삭제와 chk_edge 를 건너뜀 (예: {no_raw[0]})')
 
 
 def apply_recheck(a):
@@ -297,12 +317,13 @@ def main():
     ap.add_argument('--hold')
     ap.add_argument('--recheck')
     ap.add_argument('--apply-recheck')
-    ap.add_argument('--raw', help='원본 프레임 폴더 (manifest frame.png). 주면 패턴 밖 라벨을 지운다')
+    ap.add_argument('--raw', help='원본 프레임 폴더 (manifest frame.png). 주면 패턴 밖 라벨을 지우고 경계선 재확인 후보(chk_edge)를 고른다')
     ap.add_argument('--margin', type=float, default=1.5, help='다시 그리지 않은 waterstain·streak 에 더할 여유 (창 px)')
     ap.add_argument('--elong', type=float, default=3.0)
     ap.add_argument('--thick', type=float, default=18.0)
     ap.add_argument('--big', type=float, default=60.0)
     ap.add_argument('--min-area', type=float, default=30.0)
+    ap.add_argument('--ws-min', type=float, default=20.0, help='waterstain 무늬 판정 하한 (긴변, 원본 px). 미만은 spot 으로 보고 수치 규칙 적용. 0 이면 끔')
     ap.add_argument('--w-thresh', type=float, default=0.1)
     ap.add_argument('--workers', type=int, default=16)
     a = ap.parse_args()
