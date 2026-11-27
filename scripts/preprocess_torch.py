@@ -17,6 +17,8 @@ numpy 버전과 다른 점 (ONNX/TensorRT 에서 되는 연산만 쓰기 위해)
     회전·선형 SE 를 1/⌈max(H,W)/448⌉ 해상도에서 하고 업샘플. 줄무늬 각도는 1/4 해상도 구조 텐서로 (TensorRT 10.1 이 896² 원해상도 각도 → GridSample
     조합에서 빌드 중 FPE 로 죽음, 2026-10-21 확인; 1/4 해상도 각도면 정상)
 학습 파라미터는 없다(고정 레이어). ONNX opset 17 이상 (GridSample), TensorRT 8.5 이상.
+TensorRT FP16 엔진에서도 넘치지 않게 창 전체 통계는 _gmean(풀링 후 평균, 줄인 값)으로, 제곱은 줄인 값으로 계산한다 (2026-11-26).
+FP32 값은 예전 식(합÷개수)과 같다 — 입력 H·W 가 32 의 배수일 때 정확히, 아니면 가장자리 블록 가중만큼 근사.
 
 python scripts/preprocess_torch.py --check DS [--n 20] [--onnx OUT.onnx]   # numpy 버전과 비교 + ONNX 내보내기·onnxruntime 검증
 """
@@ -83,16 +85,30 @@ class FringeNormalize(nn.Module):
     def _close(self, x, kh, kw):
         return self._erode(self._dilate(x, kh, kw), kh, kw)
 
+    @staticmethod
+    def _gmean(t, k1, k2=1):
+        """창 전체 평균 (B,1,1,1). TensorRT FP16 엔진은 창 전체 축약의 합을 FP16 으로 두어 합이 65504 를 넘으면 inf 가 된다
+        (10.1, 2026-11-26 확인). 그래서 k1(×k2) 평균 풀링으로 원소 수를 줄인 뒤 평균한다 — H·W 가 k1·k2 의 배수면 FP32 값은
+        한 번에 평균한 것과 같다. 호출하는 쪽은 |t| 를 줄여 넣어 (최대 입력 1280×2048 에서) 마지막 합이 65504 를 넘지 않게 한다."""
+        t = F.avg_pool2d(t, k1, k1, ceil_mode=True)
+        if k2 > 1:
+            t = F.avg_pool2d(t, k2, k2, ceil_mode=True)
+        return t.mean(dim=(1, 2, 3), keepdim=True)
+
     def _stripe_angle(self, x):
         """줄무늬 진행 방향(라디안). 구조 텐서의 지배 gradient 방향 + 90°. 1/4 해상도에서 계산한다
         (방향은 전역값이라 충분하고, TensorRT 10.1 은 896² 원해상도 합 → GridSample 격자 조합에서 빌드 중 FPE 로 죽는다; 2026-10-21 확인)."""
-        x = F.avg_pool2d(x, 4, 4)
+        # FP16 안전: 0~1 로 줄여 기울기 ≤ 4, 제곱 ≤ 16 → 합 대신 _gmean. 각도는 비율이라 배율과 무관하다.
+        x = F.avg_pool2d(x, 4, 4) / 256.0
         gx = F.conv2d(F.pad(x, (1, 1, 1, 1), mode='reflect'), self.sobel_x)
         gy = F.conv2d(F.pad(x, (1, 1, 1, 1), mode='reflect'), self.sobel_y)
-        jxx = (gx * gx).sum(dim=(1, 2, 3))
-        jyy = (gy * gy).sum(dim=(1, 2, 3))
-        jxy = (gx * gy).sum(dim=(1, 2, 3))
-        return 0.5 * torch.atan2(2 * jxy, jxx - jyy) + math.pi / 2
+        jxx = self._gmean(gx * gx, 8)[:, 0, 0, 0]
+        jyy = self._gmean(gy * gy, 8)[:, 0, 0, 0]
+        jxy = self._gmean(gx * gy, 8)[:, 0, 0, 0]
+        num, den = 2 * jxy, jxx - jyy
+        # ONNX 는 atan2 를 Div→Atan 으로 풀어 기울기가 없으면(평평한 창, FP16 언더플로) 0/0 = NaN 이 된다. torch 처럼 0 이 되게 분모를 1 로.
+        den = torch.where((num == 0) & (den == 0), torch.ones_like(den), den)
+        return 0.5 * torch.atan2(num, den) + math.pi / 2
 
     @staticmethod
     def _rotate(x, ang):
@@ -119,17 +135,21 @@ class FringeNormalize(nn.Module):
         xs_ = F.avg_pool2d(x, ss, ss)                                 # 1/4 해상도 통계
         m_s = self._blur(xs_, self.k_sigma)
         m = up(m_s)
-        v = up(self._blur(F.avg_pool2d((x - m) ** 2, ss, ss), self.k_sigma))
+        q = (x - m) / 16.0                                              # FP16 안전: (x−m)² 는 65025 까지라 1/16 로 줄여 제곱 (v/256)
+        sd = 16.0 * torch.sqrt(up(self._blur(F.avg_pool2d(q * q, ss, ss), self.k_sigma)))   # = sqrt(v), 국소 표준편차
         valid0 = (m > self.valid_mean).float()
         # 센서 잡음: 고주파 잔차의 유효 영역 평균 절대편차 (MAD 대체), 밝기 비례 바닥
         hp = x - self._blur(x, self.k_hp)
-        cnt = valid0.sum(dim=(1, 2, 3), keepdim=True).clamp_min(1.0)
-        hp_mean = (hp * valid0).sum(dim=(1, 2, 3), keepdim=True) / cnt
-        sn = 1.2533 * ((hp - hp_mean).abs() * valid0).sum(dim=(1, 2, 3), keepdim=True) / cnt + 0.5
-        mref = ((m * valid0).sum(dim=(1, 2, 3), keepdim=True) / cnt).clamp_min(1.0)
+        # 유효 영역 평균 = 평균(값·마스크) / 평균(마스크) — 합÷개수와 같은 값이고 FP16 에서 넘치지 않는다 (_gmean, 값은 1/16·1/32 로 줄여 넣음).
+        # 유효 화소가 없으면 분자도 0 이라 결과 0 — 예전 cnt.clamp_min(1) 과 같다.
+        frac = self._gmean(valid0, 8, 4)
+        frac = torch.where(frac > 0, frac, torch.ones_like(frac))
+        hp_mean = 16.0 * self._gmean(hp * valid0 / 16.0, 8, 4) / frac
+        sn = 1.2533 * 32.0 * self._gmean((hp - hp_mean).abs() * valid0 / 32.0, 8, 4) / frac + 0.5
+        mref = (16.0 * self._gmean(m * valid0 / 16.0, 8, 4) / frac).clamp_min(1.0)
         sn_loc = sn * torch.sqrt(m.clamp_min(1.0) / mref)
         # 패턴 가중 w: 변조 비율 r0→0, r1→1, 어두운 곳 0; 큰 닫힘으로 둘러싸인 구멍을 패턴으로; σ_w 블러
-        w_full = ((torch.sqrt(v) / sn_loc - self.r0) / (self.r1 - self.r0)).clamp(0, 1) * ((m - self.valid_mean) / self.valid_mean).clamp(0, 1)
+        w_full = ((sd / sn_loc - self.r0) / (self.r1 - self.r0)).clamp(0, 1) * ((m - self.valid_mean) / self.valid_mean).clamp(0, 1)
         w = F.avg_pool2d(w_full, ss, ss)                                # 1/4 해상도에서 구멍 채우기·블러
         hc = max(3, (self.hole_close // ss) | 1)
         # 패턴에 둘러싸인 구멍 = (w>0.5 를 닫은 것)의 배경 중 테두리에서 닿지 않는 곳 (저해상 max-pool 전파)
@@ -146,7 +166,10 @@ class FringeNormalize(nn.Module):
             w = torch.maximum(w, hole)
         w = up(self._blur(w, self.k_w))
         floor = self.outside_floor + (self.inside_floor - self.outside_floor) * w
-        s = torch.sqrt(v + (floor * sn_loc) ** 2)
+        # s = sqrt(v + (floor·sn_loc)²) 를 hypot 꼴로 (FP16 에서 제곱합이 넘치거나 아주 작은 항이 0 으로 날지 않게). floor·sn_loc ≥ 0.06 > 0
+        b = floor * sn_loc
+        hi, lo = torch.maximum(sd, b), torch.minimum(sd, b)
+        s = hi * torch.sqrt(1.0 + (lo / hi) ** 2)
         z = ((x - m) / s).clamp(-3, 3)
         # 줄무늬 방향 선형 opening/closing (회전 → 가로 max-pool → 되돌림) 과 정사각 opening/closing
         d = self._blur(x, self.k_den)
