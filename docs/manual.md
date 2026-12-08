@@ -482,6 +482,33 @@ python scripts/make_review_windows.py --out OUT --src cat4:MASTER:FRAMES --src o
 
 2026-10-28 `SL_defects/review_fullwin_20261028`: 4범주 마스터 4,171 프레임 + 옛 자동 부여본 3,803 프레임 → 창 8,459 (8 워커 약 14분). 구성·제외는 `SL_defects/README.md`.
 
+### 현장 검출(과검·정탐) → not_defect 검수 창 데이터셋 (`scripts/field_p23_masks.py`, `scripts/make_field_review_windows.py`)
+
+현장 결함 검출 분석 자료(`overdetect_after_filter_*/index.csv`, 검출 한 줄: 세트 O·F·P, 판정 verdict, 유형 type_final, 상자, 프레임 경로)를
+위 전수 검수와 같은 "창 그림 한 장 = 프레임 하나" 데이터셋으로 만든다. 클래스는 기존 4범주 뒤에 `4 not_defect` 를 더한 5개다 (GUI 는 그대로 열린다, 키 `5`).
+
+1. `field_p23_masks.py`: P 세트(p23 시기, DB 에 마스크 없음) 프레임에 p23 을 현장 경로대로 다시 돌려 raw 검출(score > 0.1)의 상자 로컬 마스크를 jsonl 로 저장한다.
+   현장 재현 도구(`--tools` = `pp_nas/tools`, `nas_pipeline` → harness → vsim)를 import 해 `vsim.decode` 에 마스크 반환만 더한다. 창은 그 도구의 캐시(`wins.jsonl`)를 쓰고, 캐시에 없는 프레임은 건너뛴다.
+2. `make_field_review_windows.py`: 프레임 → 마스킹 모델(로봇 O·P 와 고정식 F 를 따로 `--masking-robot`·`--masking-fixed`) → 패턴 창(`make_review_windows.full_window`) → 0.714 배 → v5 흑백.
+   검출마다 상자와 가장 많이 겹치는 창에 넣고 그 창만 낸다 (패턴 창에 안 걸리면 상자 중심 896 창). 처음 라벨:
+   - 모양: O·F 는 DB 모델 마스크(`--db-dets` 의 mask_rle), P 는 재추론 마스크(상자 IoU ≥ 0.5, 없으면 같은 클래스 조각 합집합).
+     현장 DB 마스크는 상자 왼쪽 위로 쏠린 것이 많아, 가로·세로 폭이 상자의 `--db-fill-min`(0.75) 미만이거나 정탐인데 결함 영역 윤곽을 `--blob-cover-min`(0.7) 미만으로 덮으면 버린다.
+     모델 마스크를 못 쓰면 정탐 → 결함 영역 윤곽(`--blob-contours`, 외접 상자 IoU ≥ `--blob-iou-min` 0.3) → 상자 안 타원, 과검 → 상자.
+     같은 프레임·판정·유형에서 상자 IoU ≥ `--dup-iou`(0.3) 인 검출(고정식 DB 중복)은 모양 합집합 한 줄로 묶는다 (`labels.csv` `merged_det_ids`).
+     툴 저장(16 px²)에서 사라질 작은 라벨은 창 그림에서 1 px 씩 넓힌다.
+   - 클래스: 과검 → not_defect, P 정탐 → p23 클래스, O·F 정탐 → 유형 + 기준표 수치 규칙(코드의 `TYPE_RULE`·`initial_class`, 수치는 최종 모양으로, ring 긴 변은 상자 긴 변과 큰 값).
+   - 폴더: 판정(그 세트의 검출에 과검이 있으면 not_defect) × 세트 6개, manifest `code` = 유형. 추적 표 `windows.csv`(창 위치·원본 프레임)·`labels.csv`(라벨별 det_id·출처).
+     `--raw-links DIR` 이면 원본 프레임을 `DIR/images/<result_id>.png` 로 하드링크한다.
+
+```bash
+lim.sh -m 8 -g 1 -n nd_p23_masks -- python scripts/field_p23_masks.py --index AN/index.csv --tools W/pp_nas/tools --out OUT/p23_masks.jsonl
+lim.sh -m 8 -n nd_windows -- python scripts/make_field_review_windows.py --index AN/index.csv --out OUT_DS --db-dets dets.csv --p-masks OUT/p23_masks.jsonl \
+    --blob-contours size_contours.json --masking-robot ROBOT_MASKING.onnx --masking-fixed FIXED_MASKING.onnx [--raw-links DIR] [--workers 4] [--limit N] [--overwrite]
+```
+
+`--overwrite` 는 산출물(폴더 6개·windows.csv·labels.csv)만 지우고, 검수 결과(`labels_reviewed`·`labels_auto`·비어 있지 않은 `review_state.json`)가 있으면 멈춘다.
+결과 예와 검수법은 `SL_defects/field_nd_review_20261207/README.md`. 검수 뒤 창 → 학습 도구(`merge_review_parts.py`, `make_window_tiles.py` 등)는 아직 4범주 고정이다.
+
 ### 옛 896 패치의 프레임 내 위치 찾기 (`scripts/locate_old_patches.py`, 2026-10-28)
 
 이름이 `<프레임>_<NNNN>` 인 옛 패치(위치 정보 없음)가 원본 프레임 어디서 잘렸는지 픽셀 매칭으로 찾아 `stem,frame,x,y,diff` CSV 를 쓴다.
