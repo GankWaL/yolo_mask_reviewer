@@ -350,6 +350,12 @@ class MainWindow(QMainWindow):
         self.info.setTextInteractionFlags(Qt.TextSelectableByMouse)
         gil.addWidget(self.info)
         crow = QHBoxLayout()
+        self.bright_chk = QCheckBox('밝기 올리기 (U)')
+        self.bright_chk.setToolTip('어두운 그림을 화면에서만 밝게 본다 (×2.4). 완드·SAM·저장에는 원래 밝기를 쓴다')
+        self.bright_chk.setChecked(str(self.settings.value('brighten', 'false')).lower() == 'true')
+        self.canvas.set_brighten(self.bright_chk.isChecked())
+        self.bright_chk.toggled.connect(self._set_brighten)
+        crow.addWidget(self.bright_chk)
         crow.addStretch(1)
         self.code_btn = QPushButton('제품코드 변경…')
         self.code_btn.setToolTip('이미지에 적힌(manifest·파일명) 제품코드가 틀렸을 때 고친다. '
@@ -436,7 +442,7 @@ class MainWindow(QMainWindow):
                           ' Ctrl+Enter 는 빼기, Esc 취소\n완드: 좌클릭 비슷한 색 추가 / 우클릭 제거   '
                           'SAM2: 좌클릭 전경점 / 우클릭 배경점 / Shift+드래그 박스 → Enter 추가, Ctrl+Enter 빼기, Shift+Enter 교체\n'
                           '꼭짓점: 드래그 이동, 변 클릭 추가, 우클릭 삭제   자르기: 선 찍고 Enter → 두 인스턴스로   '
-                          '조각 분리: 떨어진 조각을 인스턴스로   C 현재 인스턴스 비우기   H 채움, O 외곽선, F 화면 맞춤')
+                          '조각 분리: 떨어진 조각을 인스턴스로   C 현재 인스턴스 비우기   H 채움, O 외곽선, U 밝기 올리기, F 화면 맞춤')
         help_lbl.setStyleSheet('color: #888; font-size: 11px;')
         help_lbl.setWordWrap(True)
         rl.addWidget(help_lbl)
@@ -509,6 +515,7 @@ class MainWindow(QMainWindow):
         self.act_fill.setChecked(True)
         self.act_outline = act('외곽선 표시', self.toggle_outline, 'O', vm, checkable=True)
         self.act_outline.setChecked(True)
+        act('밝기 올리기', lambda: self.bright_chk.toggle(), 'U', vm)
         self.act_keep_holes = act('구멍 유지 저장·내보내기 (다리 폴리곤)', self.toggle_keep_holes, None, fm, checkable=True)
         self.act_keep_holes.setToolTip('켜면 편집본·자동 라벨·내보내기 폴리곤이 관통 구멍을 남긴다. dataset.yaml 의 keep_holes 가 기본값.')
         act('화면 맞춤', self.canvas.fit, 'F', vm)
@@ -1641,6 +1648,10 @@ class MainWindow(QMainWindow):
     def toggle_fill(self):
         self.canvas.show_fill = self.act_fill.isChecked()
         self.canvas.update()
+
+    def _set_brighten(self, on):
+        self.canvas.set_brighten(on)
+        self.settings.setValue('brighten', bool(on))
 
     def toggle_outline(self):
         self.canvas.show_outline = self.act_outline.isChecked()

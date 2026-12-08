@@ -7,7 +7,8 @@
 
 창 (기존 전수 검수 make_review_windows.py 와 같은 형식):
   프레임 → 마스킹 모델(make_defect_patches.Masker; 로봇 O·P 와 고정식 F 는 ONNX 가 다르다) → 패턴 인스턴스 bbox±margin 을 align 배수 창
-  (make_review_windows.full_window) → scale 배(INTER_AREA, align 배수) → v5 전처리 흑백(preprocess_v5 → to_gray) → 1채널 PNG.
+  (make_review_windows.full_window) → scale 배(INTER_AREA, align 배수) → 1채널 PNG. 그림은 --image raw(기본, 전처리 없는 원본 흑백)
+  또는 v5(preprocess_v5 → to_gray, 기존 전수 검수 창과 같은 전처리).
   검출마다 상자와 가장 많이 겹치는 창 하나에 주 배정하고, 주 배정된 검출이 있는 창만 낸다. 어느 창에도 안 걸리는 검출은
   상자 중심 896×896 창(프레임 안으로 밀기, win_src=det_box)으로 낸다. 낸 창에 걸치는 같은 세트의 다른 검출도 그 창에 그린다 (primary 0).
 처음 라벨 (검수자가 고칠 자동 라벨, 검수 상태는 전부 보류):
@@ -460,10 +461,12 @@ def _job(job):
         crop = img[y:y + hh, x:x + ww]
         if (sh, sw) != (hh, ww):
             crop = cv2.resize(crop, (sw, sh), interpolation=cv2.INTER_AREA)
-        z, wh, bh, _ = preprocess_v5(crop)
+        if cfg['image'] == 'v5':
+            z, wh, bh, _ = preprocess_v5(crop)
+            crop = to_gray(z, wh, bh)
         ipath = os.path.join(out_root, folder, 'images', stem + '.png')
         tmp = ipath + '.tmp.png'
-        cv2.imwrite(tmp, to_gray(z, wh, bh))
+        cv2.imwrite(tmp, crop)
         os.replace(tmp, ipath)
         with open(os.path.join(out_root, folder, 'labels', stem + '.txt'), 'w') as f:
             f.write('\n'.join(lines) + '\n')
@@ -505,6 +508,7 @@ def main():
     ap.add_argument('--masking-robot', required=True)
     ap.add_argument('--masking-fixed', required=True)
     ap.add_argument('--raw-links', default='', help='원본 프레임 하드링크 폴더 (DIR/images/<result_id>.png)')
+    ap.add_argument('--image', choices=('raw', 'v5'), default='raw', help='창 그림: raw = 전처리 없는 원본 흑백, v5 = v5 전처리 흑백')
     ap.add_argument('--scale', type=float, default=0.714)
     ap.add_argument('--margin', type=int, default=30)
     ap.add_argument('--align', type=int, default=32)
@@ -584,7 +588,7 @@ def main():
         verdict = 'over' if any(d['verdict'] == 'over' for d in f['dets']) else 'defect'
         jobs.append((st, rid, f['path'], f['dets'], out, FOLDERS[(verdict, st)]))
     cfg = {'scale': a.scale, 'margin': a.margin, 'align': a.align, 'det_win': a.det_win, 'db_fill_min': a.db_fill_min,
-           'blob_cover_min': a.blob_cover_min, 'blob_iou_min': a.blob_iou_min}
+           'blob_cover_min': a.blob_cover_min, 'blob_iou_min': a.blob_iou_min, 'image': a.image}
     t0 = time.time()
     results = []
     with ProcessPoolExecutor(a.workers, initializer=_init, initargs=(a.masking_robot, a.masking_fixed, cfg)) as ex:
@@ -650,11 +654,12 @@ def main():
         root = os.path.join(out, fd)
         _write(os.path.join(root, 'manifest.csv'), man_fields, sorted(man[fd], key=lambda r: (r['code'], r['stem'])))
         y = {'path': root, 'train': 'images', 'val': 'images', 'names': {i: n for i, n in enumerate(NAMES)},
-             'images': f'프레임의 패턴 창(bbox±{a.margin}, align {a.align})을 {a.scale} 배로 줄여 v5 전처리한 흑백 (기존 전수 검수 창과 같은 형식)'
+             'images': f'프레임의 패턴 창(bbox±{a.margin}, align {a.align})을 {a.scale} 배로 줄인 '
+                       + ('v5 전처리 흑백 (기존 전수 검수 창과 같은 형식)' if a.image == 'v5' else '원본 흑백 (전처리 없음)')
                        + ('. 고정식은 현장 입력(crop_static 1344 → 480)과 다르다 — 검수용' if st == 'F' else ''),
              'window': {'margin': a.margin, 'align': a.align, 'scale': a.scale, 'det_win': a.det_win, 'masking_onnx': onnx[st],
                         'masking_onnx_md5': mp.md5(onnx[st])},
-             'preprocess': PREPROCESS_PARAMS,
+             'preprocess': PREPROCESS_PARAMS if a.image == 'v5' else None,
              'labels': '처음 라벨(자동, 검수 전): 과검 → not_defect, 정탐 → 4범주. 모양·클래스 출처는 ../labels.csv (shape_src, cls_src)',
              'set': st, 'group': f'{"not_defect" if verdict == "over" else "defect"}_{SETS[st][0]}', 'source_index': os.path.abspath(a.index)}
         with open(os.path.join(root, 'dataset.yaml'), 'w', encoding='utf-8') as f:

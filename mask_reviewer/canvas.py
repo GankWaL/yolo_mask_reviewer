@@ -14,6 +14,7 @@ TOOL_LABEL = {'select': '선택 (V)', 'brush': '브러시 (B)', 'eraser': '지�
 SMOOTH_MAX_PX = 60  # 보정 100% 일 때 끈 길이 (화면 px)
 
 TOOL_KEY = {'select': 'V', 'brush': 'B', 'eraser': 'E', 'polygon': 'P', 'wand': 'M', 'sam': 'S', 'vertex': 'T', 'cut': 'K'}
+BRIGHT_GAIN = 2.4         # 밝기 올리기 배율 (분석 갤러리의 brightness(2.4) 와 같음)
 VERTEX_EPS = 1.2          # 꼭짓점 편집용 외곽선 단순화 (px)
 VERTEX_GRAB_PX = 9        # 꼭짓점 잡기 반경 (화면 px)
 VERTEX_EDGE_PX = 12       # 변 위 클릭으로 꼭짓점 추가 인정 거리 (화면 px)
@@ -44,6 +45,7 @@ class MaskCanvas(QWidget):
         self.setMinimumSize(200, 200)
         self.img = None
         self.qimg = None
+        self.brighten = False       # 밝기 올리기: 화면 표시만 (완드·SAM·저장은 원래 이미지)
         self.instances = []
         self.current = -1
         self.scale = 1.0
@@ -88,11 +90,23 @@ class MaskCanvas(QWidget):
         h, w = self.img.shape[:2]
         return w, h
 
-    def set_image(self, img_bgr):
-        self.img = img_bgr
-        rgb = np.ascontiguousarray(cv2.cvtColor(img_bgr, cv2.COLOR_BGR2RGB))
+    def _make_qimg(self):
+        img = self.img
+        if self.brighten:
+            img = cv2.convertScaleAbs(img, alpha=BRIGHT_GAIN)   # 밝기 × BRIGHT_GAIN (255 에서 자름)
+        rgb = np.ascontiguousarray(cv2.cvtColor(img, cv2.COLOR_BGR2RGB))
         h, w = rgb.shape[:2]
         self.qimg = QImage(rgb.data, w, h, 3 * w, QImage.Format_RGB888).copy()
+
+    def set_brighten(self, on):
+        self.brighten = bool(on)
+        if self.img is not None:
+            self._make_qimg()
+            self.update()
+
+    def set_image(self, img_bgr):
+        self.img = img_bgr
+        self._make_qimg()
         self.poly_pts = []
         self._drag = None
         self.clear_sam(emit=False)
