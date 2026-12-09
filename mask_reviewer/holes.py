@@ -217,7 +217,7 @@ def apply_holes(img, ref_insts, tgt_insts, refiner=None, min_px=MIN_HOLE_PX):
 
 def propagate_holes_dataset(ds, codes=None, max_exemplars=3, include_auto=True, refiner=None, refine=True,
                             ckpt=None, max_targets=0, progress=None, should_stop=None, include_edited=False,
-                            eps=0.7, min_area=16.0):
+                            eps=0.7, min_area=0.0):
     """대표가 있는 제품의 보류 프레임에 대표의 구멍을 옮긴 자동 라벨을 쓴다 (propagate.propagate_dataset 와 같은 꼴).
     refine=True 면 SAM2 로 구멍 경계를 다듬는다 (refiner 를 주면 그것을, 아니면 새로 만든다). 요약 dict 반환."""
     if refine and refiner is None:

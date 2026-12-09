@@ -148,7 +148,7 @@ def _cli(argv):
     e.add_argument('--seed', type=int, default=0)
     e.add_argument('--mode', default='copy', choices=('copy', 'hardlink', 'symlink'))
     e.add_argument('--eps', type=float, default=0.7)
-    e.add_argument('--min-area', type=float, default=16.0)
+    e.add_argument('--min-area', type=float, default=0.0)
     e.add_argument('--keep-excluded', action='store_true', help='refine_dataset.py 가 train_exclude 표시한 프레임도 포함')
     e.add_argument('--round', default=None, help='학습 라운드 이름 — 내보낸 프레임의 state 에 train_round/train_split 로 기록')
     e.add_argument('--drop-classes', default=None, help='학습에서 뺄 클래스 이름 쉼표 목록 (기본: dataset.yaml dropped_names + cap; 빈 문자열이면 안 뺌)')

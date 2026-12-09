@@ -314,7 +314,7 @@ def yolo_lines(text):
     return out, n_box, n_bad
 
 
-def mask_lines(mask_path, min_area=16.0, eps=0.7, keep_holes=True):
+def mask_lines(mask_path, min_area=0.0, eps=0.7, keep_holes=True):
     """클래스 마스크 PNG(픽셀값 v = 클래스 v-1) → 폴리곤 줄 목록. 떨어진 조각은 따로."""
     import cv2
     import numpy as np

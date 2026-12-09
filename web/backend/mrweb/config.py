@@ -36,7 +36,7 @@ class Config:
     sam_max_side: int = 2048                  # 모델 서버로 보내는 크롭 한 변 상한 (모델 서버 MAX_SIDE)
     image_cache_items: int = 12               # 디코딩한 이미지를 메모리에 두는 수 (편집 연산·자동 라벨)
     save_eps: float = 0.7                     # 저장 폴리곤 단순화 (px) — GUI 와 같음
-    save_min_area: float = 16.0
+    save_min_area: float = 0.0
 
     def resolved(self, p: str) -> Path:
         return Path(os.path.expanduser(p)).resolve()

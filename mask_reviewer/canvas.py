@@ -337,7 +337,7 @@ class MaskCanvas(QWidget):
         self._vert_hover = None
         if not (0 <= self.current < len(self.instances)):
             return
-        for c in maskops.mask_contours(self.instances[self.current].mask, min_area=4.0):
+        for c in maskops.mask_contours(self.instances[self.current].mask, min_area=0.0):
             poly = maskops.simplify(c, VERTEX_EPS)
             if len(poly) >= 3:
                 self.vert_polys.append(np.asarray(poly, dtype=np.float64) + 0.5)

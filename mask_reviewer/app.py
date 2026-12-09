@@ -23,7 +23,7 @@ MAX_UNDO = 40
 THUMB_PX = 72                    # 목록 썸네일 한 변 (px)
 THUMB_CACHE_DIRNAME = '.thumb_cache'  # <데이터셋>/.thumb_cache/<stem>.jpg
 SAVE_EPS = 0.7       # 저장 시 폴리곤 단순화 (px)
-SAVE_MIN_AREA = 16.0  # 저장 시 버리는 조각 면적 (px²)
+SAVE_MIN_AREA = 0.0  # 저장 시 버리는 조각 면적 (px²), 0 = 제한 없음
 
 
 class ExportDialog(QDialog):

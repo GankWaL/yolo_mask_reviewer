@@ -539,7 +539,7 @@ class ExportReq(BaseModel):
     seed: int = 0
     copy_mode: Literal["copy", "hardlink", "symlink"] = "copy"
     eps: float = Field(default=0.7, ge=0.0, le=5.0)
-    min_area: float = Field(default=16.0, ge=0.0)
+    min_area: float = Field(default=0.0, ge=0.0)
     keep_excluded: bool = False
     round_name: str | None = Field(default=None, max_length=120)
     overwrite: bool = False

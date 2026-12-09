@@ -94,7 +94,7 @@ def merge_multi_segment(segments):
     return np.concatenate(s, axis=0)
 
 
-def mask_to_polygon(mask, eps=0.7, min_area=16.0):
+def mask_to_polygon(mask, eps=0.7, min_area=0.0):
     """마스크 -> YOLO 용 단일 폴리곤 (N,2). 조각이 여럿이면 잇는다. 비어 있으면 None."""
     cs = mask_contours(mask, min_area)
     if not cs:
@@ -103,7 +103,7 @@ def mask_to_polygon(mask, eps=0.7, min_area=16.0):
     return cs[0] if len(cs) == 1 else merge_multi_segment(cs)
 
 
-def mask_to_polygon_holes(mask, eps=0.7, min_area=16.0):
+def mask_to_polygon_holes(mask, eps=0.7, min_area=0.0):
     """마스크 -> 구멍을 남기는 단일 폴리곤 (N,2). 가장 큰 바깥 윤곽에 그 안의 구멍 윤곽들을 폭 0 의 다리로 잇는다
     (바깥 → 구멍 한 바퀴 → 같은 점으로 복귀 → 바깥 계속). cv2.fillPoly / ultralytics polygon2mask 의 짝홀 채움이
     구멍을 그대로 남긴다. 떨어진 조각은 가장 큰 것만 남는다. 비어 있으면 None."""
@@ -143,7 +143,7 @@ def yolo_line(cls, poly, w, h):
     return f'{int(cls)} ' + ' '.join(f'{v:.6f}' for v in pts.reshape(-1))
 
 
-def mask_to_yolo_line(cls, mask, w, h, eps=0.7, min_area=16.0, keep_holes=False):
+def mask_to_yolo_line(cls, mask, w, h, eps=0.7, min_area=0.0, keep_holes=False):
     """keep_holes=False 면 외곽선만(구멍 채워짐), True 면 다리 폴리곤으로 구멍을 남긴다."""
     poly = mask_to_polygon_holes(mask, eps, min_area) if keep_holes else mask_to_polygon(mask, eps, min_area)
     return None if poly is None else yolo_line(cls, poly, w, h)
@@ -241,7 +241,7 @@ def keep_largest(mask):
     return lab == i
 
 
-def split_components(mask, min_area=16.0):
+def split_components(mask, min_area=0.0):
     """연결 조각별 bool 마스크 목록 (면적 내림차순). min_area 미만 조각은 버린다."""
     n, lab, stats, _ = cv2.connectedComponentsWithStats(mask.astype(np.uint8), connectivity=8)
     parts = [(int(stats[i, cv2.CC_STAT_AREA]), i) for i in range(1, n) if stats[i, cv2.CC_STAT_AREA] >= min_area]
@@ -249,7 +249,7 @@ def split_components(mask, min_area=16.0):
     return [lab == i for _, i in parts]
 
 
-def cut_mask(mask, polyline, thickness=3, min_area=16.0):
+def cut_mask(mask, polyline, thickness=3, min_area=0.0):
     """polyline((N,2) 픽셀 좌표)로 마스크를 가른다. 선을 지운 뒤 연결 조각으로 나누고, 지운 선 픽셀은
     가장 가까운 조각에 되돌려 준다. 조각이 2개 이상이면 목록(면적 내림차순), 갈라지지 않으면 [mask]."""
     pts = np.round(np.asarray(polyline, dtype=np.float64)).astype(np.int32).reshape(-1, 1, 2)

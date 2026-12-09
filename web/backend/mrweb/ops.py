@@ -36,7 +36,7 @@ def run(ds, stem: str, op: str, inst: dict, line=None, k: int = 3, polys=None) -
         mm = maskops.smooth(np.pad(m, pad), k)
         return one(mm, x - pad, y - pad)
     if op == "split":
-        parts = maskops.split_components(m, min_area=16.0)
+        parts = maskops.split_components(m, min_area=0.0)
         return {"masks": [p for p in (rle.pack_local(c, x, y) for c in parts) if p]}
     if op == "cut":
         if not line or len(line) < 2:
@@ -46,7 +46,7 @@ def run(ds, stem: str, op: str, inst: dict, line=None, k: int = 3, polys=None) -
         return {"masks": [p for p in (rle.pack_local(c, x, y) for c in parts) if p]}
     if op == "contours":
         polys = []
-        for c in maskops.mask_contours(m, min_area=4.0):
+        for c in maskops.mask_contours(m, min_area=0.0):
             poly = maskops.simplify(c, VERTEX_EPS)
             if len(poly) >= 3:
                 polys.append((np.asarray(poly, np.float64) + np.array([x, y], np.float64)).round(2).tolist())

@@ -50,7 +50,7 @@ def _place(src, dst, mode):
 
 
 def export_dataset(ds, out_dir, statuses=('ok',), val_ratio=0.1, seed=0, copy_mode='copy',
-                   eps=0.7, min_area=16.0, progress=None, keep_excluded=False, round_name=None, drop_classes=None):
+                   eps=0.7, min_area=0.0, progress=None, keep_excluded=False, round_name=None, drop_classes=None):
     """progress(i, n, stem) 콜백은 선택. 요약 dict 반환.
     drop_classes: 학습에서 완전히 뺄 클래스 이름 (None 이면 ds.dropped_names = dataset.yaml dropped_names + 5클래스의 'cap').
     그 클래스 인스턴스는 버리고 names 에서도 빼서 id 를 앞으로 당긴다 (2026-09-23 cap 제외 규칙).

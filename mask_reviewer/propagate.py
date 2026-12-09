@@ -92,7 +92,7 @@ class Sam2Propagator:
 
 
 def propagate_dataset(ds, codes=None, max_exemplars=3, include_auto=True, max_targets=0,
-                      ckpt=None, propagator=None, progress=None, should_stop=None, eps=0.7, min_area=16.0,
+                      ckpt=None, propagator=None, progress=None, should_stop=None, eps=0.7, min_area=0.0,
                       include_edited=False):
     """대표가 있는 제품의 보류 이미지에 자동 라벨을 쓴다.
 

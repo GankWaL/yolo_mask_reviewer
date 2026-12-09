@@ -294,7 +294,7 @@ class Dataset:
             m |= inst.mask
         return round(1.0 - maskops.iou(m, self.original_union(stem, w, h)), 4)
 
-    def write_auto(self, stem, instances, w, h, source, score=None, ref=None, eps=0.7, min_area=16.0):
+    def write_auto(self, stem, instances, w, h, source, score=None, ref=None, eps=0.7, min_area=0.0):
         """자동 라벨을 labels_auto/ 에 쓰고 state 에 메타(source, score, ref, diff=원본 대비 변화량)를 남긴다. 반환: 라인 수."""
         os.makedirs(self.auto_dir, exist_ok=True)
         text = self.instances_to_text(instances, w, h, eps, min_area)
@@ -413,7 +413,7 @@ class Dataset:
         h, w = img.shape[:2]
         return img, self.parse_instances(self.label_text(stem), w, h)
 
-    def instances_to_text(self, instances, w, h, eps=0.7, min_area=16.0):
+    def instances_to_text(self, instances, w, h, eps=0.7, min_area=0.0):
         lines = []
         for inst in instances:
             line = maskops.mask_to_yolo_line(inst.cls, inst.mask, w, h, eps, min_area, keep_holes=self.keep_holes)
@@ -421,7 +421,7 @@ class Dataset:
                 lines.append(line)
         return '\n'.join(lines) + ('\n' if lines else '')
 
-    def save(self, stem, instances, w, h, eps=0.7, min_area=16.0):
+    def save(self, stem, instances, w, h, eps=0.7, min_area=0.0):
         os.makedirs(self.reviewed_dir, exist_ok=True)
         text = self.instances_to_text(instances, w, h, eps, min_area)
         with open(self.reviewed_label_path(stem), 'w', encoding='utf-8') as f:
