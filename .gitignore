@@ -10,3 +10,8 @@ part1
 
 # 로컬 전용 프로젝트 규칙 (IP 등 내부 정보 포함, 원격에 올리지 않음)
 docs/CLAUDE.md
+
+# 웹 검수 툴 빌드 산출물 (web/run.sh 가 만든다)
+web/backend/.venv/
+web/frontend/node_modules/
+web/frontend/dist/
