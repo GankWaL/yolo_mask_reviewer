@@ -23,9 +23,10 @@ import yaml
 from . import maskops
 
 IMG_EXTS = ('.png', '.jpg', '.jpeg', '.bmp')
-STATUSES = ('pending', 'ok', 'reject')
-STATUS_LABEL = {'pending': '보류', 'ok': '확정', 'reject': '제외'}
-STATUS_MARK = {'pending': '·', 'ok': '✔', 'reject': '✖'}
+# discuss(경계): 클래스 분류가 애매해 여럿이 같이 보고 정할 이미지. 확정이 아니므로 내보내기 기본값(확정만)에 들지 않는다.
+STATUSES = ('pending', 'ok', 'reject', 'discuss')
+STATUS_LABEL = {'pending': '보류', 'ok': '확정', 'reject': '제외', 'discuss': '경계'}
+STATUS_MARK = {'pending': '·', 'ok': '✔', 'reject': '✖', 'discuss': '?'}
 REVIEWED_DIR = 'labels_reviewed'
 AUTO_DIR = 'labels_auto'
 STATE_FILE = 'review_state.json'

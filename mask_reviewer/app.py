@@ -411,9 +411,11 @@ class MainWindow(QMainWindow):
         sl = QVBoxLayout(gs)
         srow = QHBoxLayout()
         self.status_btn = {}
-        for s, key in (('ok', 'Space'), ('pending', 'W'), ('reject', 'X')):
+        for s, key in (('ok', 'Space'), ('pending', 'W'), ('reject', 'X'), ('discuss', 'I')):
             b = QPushButton(f'{STATUS_MARK[s]} {STATUS_LABEL[s]} ({key})')
             b.setCheckable(True)
+            if s == 'discuss':
+                b.setToolTip('경계: 클래스 분류가 애매해 같이 보고 정할 이미지 (메모에 헷갈린 클래스를 적어 두면 좋다)')
             b.clicked.connect(lambda _, s=s: self.set_status(s, advance=(s != 'pending')))
             self.status_btn[s] = b
             srow.addWidget(b)
@@ -478,6 +480,9 @@ class MainWindow(QMainWindow):
             return a
 
         act('데이터셋 열기…', self.open_dialog, 'Ctrl+O', fm)
+        act('이미지 폴더 가져오기…', self.import_folder, 'Ctrl+Shift+O', fm)
+        act('서버로 보내기…', self.upload_to_server, None, fm)
+        fm.addSeparator()
         act('저장', lambda: self.save_current(force=True), 'Ctrl+S', fm)
         act('YOLO 로 내보내기…', self.export, 'Ctrl+E', fm)
         fm.addSeparator()
@@ -499,6 +504,7 @@ class MainWindow(QMainWindow):
         act('확정 + 다음', lambda: self.set_status('ok', True), 'Space', em)
         act('보류', lambda: self.set_status('pending', False), 'W', em)
         act('제외 + 다음', lambda: self.set_status('reject', True), 'X', em)
+        act('경계(클래스 논의) + 다음', lambda: self.set_status('discuss', True), 'I', em)
         act('대표 지정/해제', self.toggle_exemplar, 'R', em)
         am = mb.addMenu('자동')
         act('SAM2 대표 전파…', self.run_propagate, 'Ctrl+P', am)
@@ -577,13 +583,34 @@ class MainWindow(QMainWindow):
 
     # ================================================================ 데이터셋
     def open_dialog(self):
-        d = QFileDialog.getExistingDirectory(self, '데이터셋 폴더 (images/ labels/ 포함)',
+        d = QFileDialog.getExistingDirectory(self, '데이터셋 폴더 (images/ labels/ 포함 — 이미지만 든 폴더면 변환을 묻습니다)',
                                              self.settings.value('last_dir', os.path.expanduser('~')))
         if d:
             self.open_dataset(d)
 
+    def import_folder(self, src=''):
+        """이미지 폴더(+ 라벨 폴더) → 검수 데이터셋으로 바꾸고 연다."""
+        from .io_dialogs import FolderImportDialog
+        self.save_current()
+        dlg = FolderImportDialog(self, src or '')
+        if dlg.exec_() == QDialog.Accepted and dlg.out_dir:
+            self.open_dataset(dlg.out_dir)
+
+    def upload_to_server(self):
+        """작업할 폴더(기본: 지금 연 데이터셋)를 검수 웹 서버로 올린다."""
+        from .io_dialogs import UploadDialog
+        self.save_current()
+        UploadDialog(self, self.ds.root if self.ds else '').exec_()
+
     def open_dataset(self, path):
         self.save_current()
+        if not os.path.isdir(os.path.join(path, 'images')):
+            # images/ 가 없는 폴더 = 이미지만 든 폴더 → 변환할지 묻는다
+            if QMessageBox.question(self, '데이터셋 형식이 아닙니다',
+                                    f'{path}\n\n이 폴더에는 images/ 가 없습니다. 이미지 폴더로 보고 검수 데이터셋 형식으로 변환할까요?\n'
+                                    '(원본은 바꾸지 않고, 옆에 새 폴더를 만듭니다)') == QMessageBox.Yes:
+                self.import_folder(path)
+            return
         try:
             ds = Dataset(path)
         except Exception as e:
@@ -655,7 +682,7 @@ class MainWindow(QMainWindow):
         m = QMenu(self)
         m.addAction(f'선택 {n}장').setEnabled(False)
         m.addSeparator()
-        for st in ('ok', 'pending', 'reject'):
+        for st in ('ok', 'pending', 'reject', 'discuss'):
             m.addAction(f'{STATUS_MARK[st]} {STATUS_LABEL[st]}', lambda st=st: self.set_status(st))
         m.addSeparator()
         m.addAction('제품코드 변경…', self.edit_code)
@@ -923,7 +950,7 @@ class MainWindow(QMainWindow):
     def _style_item(self, it, s):
         st = self.ds.state.status(s)
         it.setForeground(QColor(60, 160, 60) if st == 'ok' else QColor(170, 60, 60) if st == 'reject'
-                         else QColor(0, 0, 0))
+                         else QColor(200, 130, 0) if st == 'discuss' else QColor(0, 0, 0))
         it.setToolTip(f'{self.ds.code(s)} · {STATUS_LABEL[st]} · 라벨 {self._label_desc(s)}'
                       + (' · ★대표' if self.ds.state.exemplar(s) else ''))
 
@@ -939,6 +966,7 @@ class MainWindow(QMainWindow):
     def _update_progress(self):
         c = self.ds.state.counts(self.ds.stems)
         self.progress.setText(f'확정 {c["ok"]} · 보류 {c["pending"]} · 제외 {c["reject"]} · '
+                              + (f'경계 {c["discuss"]} · ' if c['discuss'] else '') +
                               f'편집됨 {self.ds.count_edited()} · 자동 {self.ds.count_auto()} · 대표 {len(self.ds.exemplars())}'
                               f' / 전체 {len(self.ds.stems)}   (목록 {self.list.count()})')
 

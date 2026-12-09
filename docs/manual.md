@@ -356,12 +356,12 @@ python scripts/split_by_category.py --merge-back GROUPS --out MASTER           #
 ### 결함 라벨 기준표 적용 (`scripts/apply_label_criteria.py`, 2026-10-21)
 
 4범주 마스터(`…_pp_4cat`)에 기준표 `SL_defects/docs/label_criteria_20261021.md` 를 적용해 새 마스터와 확인용 검수 폴더를 만든다. waterstain 은 육안 라벨을 유지하고,
-그 밖은 수치 규칙으로 옮긴다: 길쭉함 ≥ 3 이고 두께 ≤ 18px → scratch, 길쭉함 ≥ 3 이고 두꺼움 → streak, 긴변 > 60px → streak, 나머지 spot. 면적 30px² 미만과 패턴 밖(v5 패턴 가중
+그 밖은 수치 규칙으로 옮긴다: 길쭉함 ≥ 3 이고 두께 ≤ 18px → scratch, 길쭉함 ≥ 3 이고 두꺼움 → streak, 긴변 > 60px → streak, 나머지 spot. 패턴 밖(v5 패턴 가중
 w ≥ 0.1 픽셀이 폴리곤 안에 없음)은 삭제, scratch 조각은 10px 이내면 병합. 두께는 최소 외접 사각형 짧은변과 거리변환 최대 반경×2 중 작은 값(꺾인 가는 선 보호). 개별 지시는
 `--override CSV(patch,from,to,note)`, `to=recheck` 면 라벨을 두고 `4_recheck` 로.
 
 ```bash
-python scripts/apply_label_criteria.py MASTER --orig ORIG_PATCH_DS --out MASTER_v2 [--override overrides.csv] [--thick 18 --elong 3 --big 60 --min-area 30 --gap 10 --w-thresh 0.1]
+python scripts/apply_label_criteria.py MASTER --orig ORIG_PATCH_DS --out MASTER_v2 [--override overrides.csv] [--thick 18 --elong 3 --big 60 --min-area 0 --gap 10 --w-thresh 0.1]
 ```
 
 출력: `MASTER_v2/`(images 하드링크, labels/, manifest `changed` 열, `changes.csv`, dataset.yaml `criteria:`)와 `MASTER_v2_review/{1_reassigned,2_merged,3_deleted,4_recheck}`.
@@ -408,7 +408,7 @@ python scripts/split_review_parts.py DS --apply OUT     # part*/labels_reviewed 
 
 | 출력 | 창 | 하는 일 |
 |---|---|---|
-| `--out` | 판정 ok·reject | manifest 에 `status`·`train_exclude`(ok 가 아니면 1)·`edited`. ok 창에 수치 규칙: 면적 30px² 미만·패턴 밖(`--raw` 원본 프레임으로 w 계산) 삭제, 긴변 `--ws-min`(기본 20px, 원본 px) 미만 waterstain 은 spot 으로 보고 재배정, spot·scratch 재배정(길쭉함 3·두께 18·긴변 60, 원본 px), 검수자가 다시 그리지 않은 waterstain·streak 에 `--margin`(기본 1.5 창 px) 여유. 바뀐 것은 `changes.csv` |
+| `--out` | 판정 ok·reject | manifest 에 `status`·`train_exclude`(ok 가 아니면 1)·`edited`. ok 창에 수치 규칙: 패턴 밖(`--raw` 원본 프레임으로 w 계산) 삭제(면적 하한은 `--min-area`, 기본 0 = 없음), 긴변 `--ws-min`(기본 20px, 원본 px) 미만 waterstain 은 spot 으로 보고 재배정, spot·scratch 재배정(길쭉함 3·두께 18·긴변 60, 원본 px), 검수자가 다시 그리지 않은 waterstain·streak 에 `--margin`(기본 1.5 창 px) 여유. 바뀐 것은 `changes.csv` |
 | `--hold` | 보류·판정 없음 (툴에서 보류로 보임) | 부분 폴더의 labels/·labels_reviewed/·review_state 를 그대로 옮긴 검수 폴더. 학습 제외 |
 | `--recheck` | out 의 ok 창 중 눈으로 정할 것 | `code` = `chk_streak_small`(길쭉하지 않고 긴변 60px 이하인 streak: 경계선 위·흐린 덩어리인지, 무늬가 보이는 waterstain 인지, 또렷한 점인지 / 길쭉하고 가는 streak: 경계선 위인지 scratch 인지) / `chk_ws_from_streak`(검수자가 streak→waterstain: 경계선 위인지, 아니면 무늬가 보이는지) / `chk_edge`(streak 이 아닌데 밝은 경계선에 닿은 것: 기준표 §2.1 의 경계선 위인지 — 선 모양이 바뀌었거나 선을 따라 붙어 이어짐, 가로지르는 긁힘은 제외; `--raw` 를 줄 때만, `chk_ws_from_streak` 로 이미 묻는 인스턴스는 제외), 메모 = 창 px 위치·질문, 상태 보류. 한 창에 여러 종류면 `code` 는 첫 번째 것 |
 
@@ -498,7 +498,7 @@ python scripts/make_review_windows.py --out OUT --src cat4:MASTER:FRAMES --src o
      현장 DB 마스크는 상자 왼쪽 위로 쏠린 것이 많아, 가로·세로 폭이 상자의 `--db-fill-min`(0.75) 미만이거나 정탐인데 결함 영역 윤곽을 `--blob-cover-min`(0.7) 미만으로 덮으면 버린다.
      모델 마스크를 못 쓰면 정탐 → 결함 영역 윤곽(`--blob-contours`, 외접 상자 IoU ≥ `--blob-iou-min` 0.3) → 상자 안 타원, 과검 → 상자.
      같은 프레임·판정·유형에서 상자 IoU ≥ `--dup-iou`(0.3) 인 검출(고정식 DB 중복)은 모양 합집합 한 줄로 묶는다 (`labels.csv` `merged_det_ids`).
-     툴 저장(16 px²)에서 사라질 작은 라벨은 창 그림에서 1 px 씩 넓힌다.
+     툴 저장에서 폴리곤이 안 되는 1\~2 px 라벨은 창 그림에서 1 px 씩 넓힌다.
    - 클래스: 과검 → not_defect, P 정탐 → p23 클래스, O·F 정탐 → 유형 + 기준표 수치 규칙(코드의 `TYPE_RULE`·`initial_class`, 수치는 최종 모양으로, ring 긴 변은 상자 긴 변과 큰 값).
    - 폴더: 판정(그 세트의 검출에 과검이 있으면 not_defect) × 세트 6개, manifest `code` = 유형. 추적 표 `windows.csv`(창 위치·원본 프레임)·`labels.csv`(라벨별 det_id·출처).
      `--raw-links DIR` 이면 원본 프레임을 `DIR/images/<result_id>.png` 로 하드링크한다.
@@ -555,7 +555,7 @@ CUDA_DEVICE_ORDER=PCI_BUS_ID python scripts/pseudo_label_4cat.py ~/jhw/data/SL_d
     --pt RUNS/cat4_y26s_640_fn_dice_20261023/weights/best.pt --imgsz 640 --unet RUNS/cat4_unet_448_fn_skel_20261023/best.pt [--device 0] [--empty-keep 1.0] [--limit N]
 ```
 
-인스턴스마다 위에서부터 처음 맞는 것(수치는 `apply_label_criteria.py` 기준표와 같음): 면적 < 30px²·패턴 밖(v5 w ≥ 0.1 픽셀 없음) 삭제 → ① 4범주 YOLO 검출(conf ≥ 0.1)과 마스크 IoU ≥ 0.3 또는 GT 덮임 ≥ 0.5 로 맞으면 그 종류 →
+인스턴스마다 위에서부터 처음 맞는 것(수치는 `apply_label_criteria.py` 기준표와 같음): 패턴 밖(v5 w ≥ 0.1 픽셀 없음) 삭제(면적 하한 `--min-area` 기본 0) → ① 4범주 YOLO 검출(conf ≥ 0.1)과 마스크 IoU ≥ 0.3 또는 GT 덮임 ≥ 0.5 로 맞으면 그 종류 →
 ② 길쭉함 ≥ 3 → 두께 ≤ 18px 면 scratch 아니면 streak → ③ UNet 확률맵의 마스크 안 전경 비율 ≥ 0.3 이면 전경 다수 클래스(spot 인데 긴변 > 60px 면 streak) → ④ 긴변 ≤ 60px 면 spot →
 ⑤ 못 정함(긴변 > 60px; edgecrack 둘레·stain 같은 영역 라벨)은 **그 패치를 통째로 뺀다**(라벨 없는 결함을 배경으로 가르치지 않기 위해). 빈 라벨 패치는 `--empty-keep` 비율만큼 넣는다.
 출력 `OUT/{images,labels,manifest.csv(excluded 열),changes.csv(인스턴스별 판정·출처),dataset.yaml}`. 합친 학습은 yaml 의 `train:` 에 두 폴더를 나열한다 (`SL_defects/defects_4cat_plus260601_20261026.yaml`).
@@ -848,7 +848,7 @@ python scripts/cap_per_code.py ~/jhw/data/SL/yolo26_dataset/train_class139 --out
 ```
 OUT/
   images/train, images/val     (val 비율 0 이면 images/ 평면 — 학습 서버에서 분할)
-  labels/train, labels/val     편집본은 마스크→폴리곤(단순화 eps 0.7px, 16px² 미만 조각 버림), 미편집은 원본 그대로
+  labels/train, labels/val     편집본은 마스크→폴리곤(단순화 eps 0.7px, 면적 하한 없음), 미편집은 원본 그대로
   dataset.yaml                 path/train/val/names (원본 names 에서 학습 제외 클래스 dropped_names·cap 을 뺀 목록, id 당김; 2026-09-23)
   export_manifest.csv          stem, code, split, status, edited, label_src(reviewed/auto/original), n_inst, source
 ```

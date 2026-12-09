@@ -3,7 +3,7 @@
 
 규칙 (한 인스턴스에 위에서부터 처음 맞는 것; 긴변은 최소 외접 회전 사각형, 두께는 사각형 짧은변과 거리변환 최대 반경×2 중 작은 값,
       길쭉함은 사각형 비율과 면적/두께² 중 큰 값 — 꺾인 가는 선이 두껍게 재이지 않게):
-  삭제   면적 < --min-area(30px²), 패턴 밖(폴리곤 안에 v5 패턴 가중 w ≥ --w-thresh(0.1) 픽셀이 없음; 0.5 는 변조 약한 제품면까지 지워 0.1 로 낮춤)
+  삭제   면적 < --min-area(기본 0 = 하한 없음), 패턴 밖(폴리곤 안에 v5 패턴 가중 w ≥ --w-thresh(0.1) 픽셀이 없음; 0.5 는 변조 약한 제품면까지 지워 0.1 로 낮춤)
   유지   waterstain (무늬 유무는 수치가 없어 육안 라벨을 믿는다)
   ②     길쭉함 ≥ --elong(3) 이고 두께 ≤ --thick(18px) → scratch
   ③     길쭉함 ≥ 3 이고 두꺼움 → streak
@@ -169,7 +169,7 @@ def main():
     ap.add_argument('--elong', type=float, default=3.0)
     ap.add_argument('--thick', type=float, default=18.0)
     ap.add_argument('--big', type=float, default=60.0)
-    ap.add_argument('--min-area', type=float, default=30.0)
+    ap.add_argument('--min-area', type=float, default=0.0)
     ap.add_argument('--gap', type=int, default=10)
     ap.add_argument("--w-thresh", type=float, default=0.1)
     ap.add_argument('--workers', type=int, default=12)

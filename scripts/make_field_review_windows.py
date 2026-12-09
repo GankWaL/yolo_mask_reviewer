@@ -18,7 +18,7 @@
         모델 마스크를 못 쓰면: 정탐 → 결함 영역 윤곽(--blob-contours, 외접 상자가 검출 상자와 IoU ≥ --blob-iou-min) → 상자 내접 타원 / 과검 → 상자.
         같은 프레임·판정·유형에서 상자 IoU ≥ --dup-iou 인 검출(고정식 DB 의 중복)은 모양 합집합 한 줄로 묶는다 (labels.csv merged_det_ids).
         프레임 좌표 마스크를 창으로 잘라 가장 큰 조각의 바깥 윤곽 1줄.
-        검수 툴이 저장할 때 16px² 미만 조각을 버리므로 그 왕복에서 사라질 라벨은 창 그림 px 에서 1px 씩 최대 3회 팽창, 안 되면 상자.
+        검수 툴이 저장할 때 윤곽이 3점 미만인 조각(1~2px)은 폴리곤이 안 되므로 그 왕복에서 사라질 라벨은 창 그림 px 에서 1px 씩 최대 3회 팽창, 안 되면 상자.
   클래스  과검 → not_defect. P 정탐 → p23 이 낸 클래스. O·F 정탐 → 유형(type_final) + 라벨 기준표 수치 규칙 (initial_class, 대응표 TYPE_RULE).
         수치는 위에서 정한 모양으로 잰다. ring 의 긴 변은 모양과 검출 상자 긴 변 중 큰 값.
 출력 OUT/:
@@ -331,14 +331,14 @@ def _overlap(box, win):
 
 
 def _label_line(cls, sub, ww, hh, sw, sh):
-    """창(원본 px) 마스크 sub → (정규화 라벨 줄, 창 그림 px 다각형, 모양 꼬리표). 툴 저장 왕복(16px²)에서 사라지면 팽창 → 상자."""
+    """창(원본 px) 마스크 sub → (정규화 라벨 줄, 창 그림 px 다각형, 모양 꼬리표). 툴 저장 왕복에서 사라지면 팽창 → 상자."""
     cnt = largest_contour(sub)
     if cnt is None:
         return None
     norm = cnt / [ww, hh]
     if len(cnt) >= 3:
         pimg = norm * [sw, sh]
-        if maskops.mask_to_yolo_line(cls, maskops.polygon_to_mask(pimg, sh, sw), sw, sh, 0.7, 16.0):
+        if maskops.mask_to_yolo_line(cls, maskops.polygon_to_mask(pimg, sh, sw), sw, sh, 0.7, 0.0):
             return maskops.yolo_line(cls, norm, 1.0, 1.0), pimg, ''
     # 창 그림 px 에서 팽창
     mimg = np.zeros((sh, sw), np.uint8)
@@ -350,7 +350,7 @@ def _label_line(cls, sub, ww, hh, sw, sh):
     k = np.ones((3, 3), np.uint8)
     for it in range(1, 4):
         mimg = cv2.dilate(mimg, k)
-        poly = maskops.mask_to_polygon(mimg.astype(bool), 0.7, 16.0)
+        poly = maskops.mask_to_polygon(mimg.astype(bool), 0.7, 0.0)
         if poly is not None:
             return maskops.yolo_line(cls, poly, sw, sh), poly, f'+dilate{it}'
     ys, xs = np.nonzero(sub)

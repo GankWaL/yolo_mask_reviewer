@@ -1,0 +1,7 @@
+# mask-reviewer-web 백엔드 (python 3.10+). torch 는 필요 없다 — GPU 계산은 모델 서버(dxr-data-hub model_server)가 한다.
+fastapi>=0.115
+uvicorn>=0.30
+numpy>=1.21,<3
+opencv-python-headless>=4.5,<5
+PyYAML>=5.4,<7
+pillow>=10

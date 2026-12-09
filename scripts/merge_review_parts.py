@@ -45,7 +45,7 @@ from mask_reviewer import maskops  # noqa: E402
 from split_by_category import NEW_NAMES, link_or_copy, read_csv, write_csv  # noqa: E402
 
 SPOT, WS, SC, ST = range(4)
-EPS, MIN_AREA_WIN = 0.7, 16.0  # 검수 툴 저장과 같은 폴리곤 단순화
+EPS, MIN_AREA_WIN = 0.7, 0.0  # 검수 툴 저장과 같은 폴리곤 단순화 (면적 하한 없음)
 
 
 def read_labels(path):
@@ -322,7 +322,7 @@ def main():
     ap.add_argument('--elong', type=float, default=3.0)
     ap.add_argument('--thick', type=float, default=18.0)
     ap.add_argument('--big', type=float, default=60.0)
-    ap.add_argument('--min-area', type=float, default=30.0)
+    ap.add_argument('--min-area', type=float, default=0.0)
     ap.add_argument('--ws-min', type=float, default=20.0, help='waterstain 무늬 판정 하한 (긴변, 원본 px). 미만은 spot 으로 보고 수치 규칙 적용. 0 이면 끔')
     ap.add_argument('--w-thresh', type=float, default=0.1)
     ap.add_argument('--workers', type=int, default=16)

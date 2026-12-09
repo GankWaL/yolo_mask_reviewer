@@ -7,7 +7,7 @@
 OLD_DS: images/{train,val}, labels/{train,val} (YOLO seg 폴리곤, 클래스 0 뿐). OUT: images/(하드링크, train+val 합침) labels/ manifest.csv changes.csv dataset.yaml.
 
 인스턴스마다 (위에서부터 처음 맞는 것; 기준표 docs/label_criteria_20261021.md 와 apply_label_criteria.py 의 수치 그대로):
-  삭제     면적 < 30px², 패턴 밖(v5 패턴 가중 w ≥ 0.1 픽셀 없음)
+  삭제     면적 < --min-area(기본 0 = 하한 없음), 패턴 밖(v5 패턴 가중 w ≥ 0.1 픽셀 없음)
   ① yolo   4범주 YOLO 검출(conf ≥ --conf 0.1)과 마스크 IoU ≥ 0.3 또는 GT 덮임 ≥ 0.5 로 맞으면 그 검출의 종류
   ② rule   길쭉함 ≥ 3 → 두께 ≤ 18px 면 scratch, 아니면 streak
   ③ unet   UNet 확률맵의 GT 마스크 안 전경(배경 아님) 비율 ≥ 0.3 이면 전경 다수 클래스 (spot 인데 긴변 > 60px 면 streak)
@@ -72,7 +72,7 @@ def main():
     ap.add_argument('--pt', required=True); ap.add_argument('--imgsz', type=int, default=640)
     ap.add_argument('--unet', required=True); ap.add_argument('--device', default='0')
     ap.add_argument('--conf', type=float, default=0.1); ap.add_argument('--iou', type=float, default=0.3); ap.add_argument('--cover', type=float, default=0.5)
-    ap.add_argument('--min-area', type=float, default=30); ap.add_argument('--w-thresh', type=float, default=0.1)
+    ap.add_argument('--min-area', type=float, default=0.0); ap.add_argument('--w-thresh', type=float, default=0.1)
     ap.add_argument('--elong', type=float, default=3); ap.add_argument('--thick', type=float, default=18); ap.add_argument('--big', type=float, default=60)
     ap.add_argument('--fg', type=float, default=0.3, help='UNet 전경 비율 하한')
     ap.add_argument('--empty-keep', type=float, default=1.0); ap.add_argument('--limit', type=int, default=0)
