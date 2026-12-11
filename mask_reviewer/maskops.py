@@ -26,15 +26,32 @@ def parse_yolo_line(line, w, h):
 
 def polygon_to_mask(pts, h, w):
     """(N,2) 픽셀 폴리곤 -> bool 마스크 (경계 픽셀 포함)."""
-    m = np.zeros((h, w), np.uint8)
+    m = np.zeros((h, w), bool)
     if pts is not None and len(pts) >= 3:
-        cv2.fillPoly(m, [np.round(pts).astype(np.int32)], 1)
-    return m.astype(bool)
+        cv2.fillPoly(m.view(np.uint8), [np.round(pts).astype(np.int32)], 1)   # bool 메모리에 바로 (복사 없음)
+    return m
+
+
+def mask_bbox(mask):
+    """마스크가 차지하는 (x0, y0, x1, y1) (x1·y1 은 끝 다음). 비었으면 None."""
+    m = mask if mask.flags.c_contiguous else np.ascontiguousarray(mask)
+    x, y, w, h = cv2.boundingRect(m.view(np.uint8) if m.dtype == bool else m.astype(np.uint8))
+    return (x, y, x + w, y + h) if w and h else None
+
+
+def _find_contours(mask, mode, method):
+    """findContours 를 마스크가 있는 사각형 안에서만 (큰 영상의 작은 객체가 빨라진다). 좌표는 원래 영상 기준."""
+    bb = mask_bbox(mask)
+    if bb is None:
+        return (), None
+    x0, y0, x1, y1 = bb
+    roi = np.ascontiguousarray(mask[y0:y1, x0:x1]).astype(np.uint8, copy=False)
+    return cv2.findContours(roi, mode, method, offset=(x0, y0))
 
 
 def mask_contours(mask, min_area=0.0):
     """외곽선(구멍 무시) 목록, 면적 내림차순. (N,2) float 배열들."""
-    cs, _ = cv2.findContours(mask.astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
+    cs, _ = _find_contours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
     out = []
     for c in cs:
         if len(c) < 3:
@@ -107,7 +124,7 @@ def mask_to_polygon_holes(mask, eps=0.7, min_area=16.0):
     """마스크 -> 구멍을 남기는 단일 폴리곤 (N,2). 가장 큰 바깥 윤곽에 그 안의 구멍 윤곽들을 폭 0 의 다리로 잇는다
     (바깥 → 구멍 한 바퀴 → 같은 점으로 복귀 → 바깥 계속). cv2.fillPoly / ultralytics polygon2mask 의 짝홀 채움이
     구멍을 그대로 남긴다. 떨어진 조각은 가장 큰 것만 남는다. 비어 있으면 None."""
-    cs, hier = cv2.findContours(mask.astype(np.uint8), cv2.RETR_CCOMP, cv2.CHAIN_APPROX_NONE)
+    cs, hier = _find_contours(mask, cv2.RETR_CCOMP, cv2.CHAIN_APPROX_NONE)
     if not cs or hier is None:
         return None
     hier = hier[0]

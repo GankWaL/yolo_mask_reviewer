@@ -16,7 +16,7 @@ from PyQt5.QtWidgets import (QAction, QActionGroup, QApplication, QCheckBox, QCo
 
 from . import codeclass, holes, maskops, propagate, sam2_helper
 from .canvas import TOOL_KEY, TOOL_LABEL, TOOLS, MaskCanvas, class_color
-from .dataset import LABEL_SOURCE_LABEL, STATUSES, STATUS_LABEL, STATUS_MARK, Dataset, Instance, is_full_code
+from .dataset import LABEL_SOURCE_LABEL, STATUSES, STATUS_LABEL, STATUS_MARK, Dataset, Instance, is_full_code, pack_instances, unpack_instances
 from .export import COPY_MODES, export_dataset
 
 MAX_UNDO = 40
@@ -331,7 +331,7 @@ class MainWindow(QMainWindow):
         self.canvas = MaskCanvas()
         cl.addWidget(self.canvas, 1)
         self.canvas.editBegan.connect(self.push_undo)
-        self.canvas.edited.connect(self._on_edited)
+        self.canvas.edited.connect(self._on_canvas_edited)
         self.canvas.instancePicked.connect(self._on_picked)
         self.canvas.cursorMoved.connect(self._on_cursor)
         self.canvas.message.connect(self.say)
@@ -405,15 +405,24 @@ class MainWindow(QMainWindow):
                 b.setToolTip(tips[t])
             grid.addWidget(b, i // 2, i % 2)
         gl.addLayout(grid)
+        self.autofill_chk = QCheckBox('구멍 자동 채우기')
+        self.autofill_chk.setToolTip('켜면 붓·다각형·완드·SAM 으로 더한 직후 그 인스턴스의 막힌 구멍을 바로 채운다 ([구멍 채우기] 를 누른 것과 같음).\n'
+                                     '지우개·빼기로 일부러 낸 구멍은 건드리지 않는다. Ctrl+Z 한 번이면 칠한 것까지 함께 되돌린다.\n'
+                                     '관통 구멍이 있는 부품(구멍 유지 저장)이면 끄고 쓴다')
+        self.autofill_chk.setChecked(str(self.settings.value('auto_fill_holes', 'false')).lower() == 'true')
+        self.autofill_chk.toggled.connect(lambda on: self.settings.setValue('auto_fill_holes', 'true' if on else 'false'))
+        gl.addWidget(self.autofill_chk)
         rl.addWidget(ginst, 1)
 
         gs = QGroupBox('검수 판정')
         sl = QVBoxLayout(gs)
         srow = QHBoxLayout()
         self.status_btn = {}
-        for s, key in (('ok', 'Space'), ('pending', 'W'), ('reject', 'X')):
+        for s, key in (('ok', 'Space'), ('pending', 'W'), ('reject', 'X'), ('discuss', 'I')):
             b = QPushButton(f'{STATUS_MARK[s]} {STATUS_LABEL[s]} ({key})')
             b.setCheckable(True)
+            if s == 'discuss':
+                b.setToolTip('경계: 클래스 분류가 애매해 같이 보고 정할 이미지 (메모에 헷갈린 클래스를 적어 두면 좋다)')
             b.clicked.connect(lambda _, s=s: self.set_status(s, advance=(s != 'pending')))
             self.status_btn[s] = b
             srow.addWidget(b)
@@ -478,6 +487,9 @@ class MainWindow(QMainWindow):
             return a
 
         act('데이터셋 열기…', self.open_dialog, 'Ctrl+O', fm)
+        act('이미지 폴더 가져오기…', self.import_folder, 'Ctrl+Shift+O', fm)
+        act('서버로 보내기…', self.upload_to_server, None, fm)
+        fm.addSeparator()
         act('저장', lambda: self.save_current(force=True), 'Ctrl+S', fm)
         act('YOLO 로 내보내기…', self.export, 'Ctrl+E', fm)
         fm.addSeparator()
@@ -499,6 +511,7 @@ class MainWindow(QMainWindow):
         act('확정 + 다음', lambda: self.set_status('ok', True), 'Space', em)
         act('보류', lambda: self.set_status('pending', False), 'W', em)
         act('제외 + 다음', lambda: self.set_status('reject', True), 'X', em)
+        act('경계(클래스 논의) + 다음', lambda: self.set_status('discuss', True), 'I', em)
         act('대표 지정/해제', self.toggle_exemplar, 'R', em)
         am = mb.addMenu('자동')
         act('SAM2 대표 전파…', self.run_propagate, 'Ctrl+P', am)
@@ -577,13 +590,34 @@ class MainWindow(QMainWindow):
 
     # ================================================================ 데이터셋
     def open_dialog(self):
-        d = QFileDialog.getExistingDirectory(self, '데이터셋 폴더 (images/ labels/ 포함)',
+        d = QFileDialog.getExistingDirectory(self, '데이터셋 폴더 (images/ labels/ 포함 — 이미지만 든 폴더면 변환을 묻습니다)',
                                              self.settings.value('last_dir', os.path.expanduser('~')))
         if d:
             self.open_dataset(d)
 
+    def import_folder(self, src=''):
+        """이미지 폴더(+ 라벨 폴더) → 검수 데이터셋으로 바꾸고 연다."""
+        from .io_dialogs import FolderImportDialog
+        self.save_current()
+        dlg = FolderImportDialog(self, src or '')
+        if dlg.exec_() == QDialog.Accepted and dlg.out_dir:
+            self.open_dataset(dlg.out_dir)
+
+    def upload_to_server(self):
+        """작업할 폴더(기본: 지금 연 데이터셋)를 검수 웹 서버로 올린다."""
+        from .io_dialogs import UploadDialog
+        self.save_current()
+        UploadDialog(self, self.ds.root if self.ds else '').exec_()
+
     def open_dataset(self, path):
         self.save_current()
+        if not os.path.isdir(os.path.join(path, 'images')):
+            # images/ 가 없는 폴더 = 이미지만 든 폴더 → 변환할지 묻는다
+            if QMessageBox.question(self, '데이터셋 형식이 아닙니다',
+                                    f'{path}\n\n이 폴더에는 images/ 가 없습니다. 이미지 폴더로 보고 검수 데이터셋 형식으로 변환할까요?\n'
+                                    '(원본은 바꾸지 않고, 옆에 새 폴더를 만듭니다)') == QMessageBox.Yes:
+                self.import_folder(path)
+            return
         try:
             ds = Dataset(path)
         except Exception as e:
@@ -655,7 +689,7 @@ class MainWindow(QMainWindow):
         m = QMenu(self)
         m.addAction(f'선택 {n}장').setEnabled(False)
         m.addSeparator()
-        for st in ('ok', 'pending', 'reject'):
+        for st in ('ok', 'pending', 'reject', 'discuss'):
             m.addAction(f'{STATUS_MARK[st]} {STATUS_LABEL[st]}', lambda st=st: self.set_status(st))
         m.addSeparator()
         m.addAction('제품코드 변경…', self.edit_code)
@@ -923,7 +957,7 @@ class MainWindow(QMainWindow):
     def _style_item(self, it, s):
         st = self.ds.state.status(s)
         it.setForeground(QColor(60, 160, 60) if st == 'ok' else QColor(170, 60, 60) if st == 'reject'
-                         else QColor(0, 0, 0))
+                         else QColor(200, 130, 0) if st == 'discuss' else QColor(0, 0, 0))
         it.setToolTip(f'{self.ds.code(s)} · {STATUS_LABEL[st]} · 라벨 {self._label_desc(s)}'
                       + (' · ★대표' if self.ds.state.exemplar(s) else ''))
 
@@ -939,6 +973,7 @@ class MainWindow(QMainWindow):
     def _update_progress(self):
         c = self.ds.state.counts(self.ds.stems)
         self.progress.setText(f'확정 {c["ok"]} · 보류 {c["pending"]} · 제외 {c["reject"]} · '
+                              + (f'경계 {c["discuss"]} · ' if c['discuss'] else '') +
                               f'편집됨 {self.ds.count_edited()} · 자동 {self.ds.count_auto()} · 대표 {len(self.ds.exemplars())}'
                               f' / 전체 {len(self.ds.stems)}   (목록 {self.list.count()})')
 
@@ -1006,9 +1041,10 @@ class MainWindow(QMainWindow):
     def _refresh_inst_list(self):
         self.inst_list.blockSignals(True)
         self.inst_list.clear()
+        areas = self.canvas.instance_areas() if self.canvas.instances is self.instances else [i.area for i in self.instances]
         for i, inst in enumerate(self.instances):
             name = self.ds.names.get(inst.cls, str(inst.cls)) if self.ds else str(inst.cls)
-            it = QListWidgetItem(f'#{i + 1}  {inst.cls}: {name}   {inst.area:,} px')
+            it = QListWidgetItem(f'#{i + 1}  {inst.cls}: {name}   {areas[i]:,} px')
             px = QPixmap(14, 14)
             px.fill(class_color(inst.cls))
             it.setIcon(QIcon(px))
@@ -1285,14 +1321,25 @@ class MainWindow(QMainWindow):
 
     # ================================================================ 편집
     def push_undo(self):
-        self.undo_stack.append(([i.copy() for i in self.instances], self.canvas.current))
+        self.undo_stack.append((pack_instances(self.instances, self.canvas.instance_bboxes()), self.canvas.current))
         if len(self.undo_stack) > MAX_UNDO:
             self.undo_stack.pop(0)
         self.redo_stack.clear()
 
-    def _restore(self, snap):
+    def _restore(self, snap, now=None):
+        """snap 으로 되돌린다. now(현재 상태 스냅샷)를 주면 그것과 같은 인스턴스는 다시 만들지 않고 그대로 쓴다
+        (객체가 많을 때 Ctrl+Z 가 바뀐 것만 되살리므로 빠르다)."""
         insts, cur = snap
-        self.instances[:] = [i.copy() for i in insts]
+        if now is not None:
+            new = []
+            for k, e in enumerate(insts):
+                o = now[k] if k < len(now) else None
+                same = (o is not None and o[0] == e[0] and o[2] == e[2]
+                        and (o[3] is None) == (e[3] is None) and (e[3] is None or np.array_equal(o[3], e[3])))
+                new.append(self.instances[k] if same else unpack_instances([e])[0])
+            self.instances[:] = new
+        else:
+            self.instances[:] = unpack_instances(insts)
         self.canvas.set_instances(self.instances, cur)
         self.dirty = True
         self._refresh_inst_list()
@@ -1301,14 +1348,28 @@ class MainWindow(QMainWindow):
         if not self.undo_stack:
             self.say('되돌릴 것이 없습니다')
             return
-        self.redo_stack.append(([i.copy() for i in self.instances], self.canvas.current))
-        self._restore(self.undo_stack.pop())
+        self.redo_stack.append((pack_instances(self.instances, self.canvas.instance_bboxes()), self.canvas.current))
+        self._restore(self.undo_stack.pop(), self.redo_stack[-1][0])
 
     def redo(self):
         if not self.redo_stack:
             return
-        self.undo_stack.append(([i.copy() for i in self.instances], self.canvas.current))
-        self._restore(self.redo_stack.pop())
+        self.undo_stack.append((pack_instances(self.instances, self.canvas.instance_bboxes()), self.canvas.current))
+        self._restore(self.redo_stack.pop(), self.undo_stack[-1][0])
+
+    def _on_canvas_edited(self):
+        """캔버스 편집 직후. 구멍 자동 채우기가 켜져 있고 더한 편집이면 현재 인스턴스의 구멍을 채운다
+        (undo 는 editBegan 에서 이미 찍었으므로 칠한 것과 한 단계로 묶인다)."""
+        if self.autofill_chk.isChecked() and self.canvas.last_add:
+            inst = self._current_inst()
+            if inst is not None and inst.mask.any():
+                filled = maskops.fill_holes(inst.mask)
+                n = int(filled.sum()) - int(inst.mask.sum())
+                if n > 0:
+                    inst.mask = filled
+                    self.canvas.rebuild()
+                    self.say(f'구멍 자동 채우기: +{n:,} px')
+        self._on_edited()
 
     def _on_edited(self):
         self.dirty = True

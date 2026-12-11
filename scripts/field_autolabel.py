@@ -986,7 +986,7 @@ def status(ds):
     for s in ds.stems:
         e = per[ds.code(s)]
         e[0] += 1
-        e[{'ok': 1, 'pending': 2, 'reject': 3}[ds.state.status(s)]] += 1
+        e[{'ok': 1, 'reject': 3}.get(ds.state.status(s), 2)] += 1   # 경계(discuss)는 보류 칸에
     print(f'  {"제품":16s} {"확정":>5s} {"보류":>5s} {"제외":>5s} / 전체')
     for code, (n, ok, pe, rj) in sorted(per.items()):
         print(f'  {code or "(없음)":16s} {ok:5d} {pe:5d} {rj:5d} / {n}')

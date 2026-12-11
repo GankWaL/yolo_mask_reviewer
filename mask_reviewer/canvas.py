@@ -1,7 +1,7 @@
 """이미지 + 마스크 오버레이 캔버스 (확대/이동, 브러시·지우개·폴리곤·완드·SAM2·꼭짓점 편집)."""
 import cv2
 import numpy as np
-from PyQt5.QtCore import QPointF, QRectF, Qt, pyqtSignal
+from PyQt5.QtCore import QPointF, QRectF, Qt, QTimer, pyqtSignal
 from PyQt5.QtGui import QColor, QImage, QPainter, QPen, QPolygonF, QBrush
 from PyQt5.QtWidgets import QWidget
 
@@ -28,9 +28,53 @@ def class_color(cls):
     return QColor(r, g, b)
 
 
+CONTOUR_DELAY_MS = 90     # 붓질 중 외곽선은 이 간격으로만 다시 딴다 (채움은 칠한 곳만 즉시 갱신)
+
+
+def qpolygon(arr):
+    """(N, 2) 배열 → QPolygonF. 점마다 QPointF 를 만들지 않고 메모리에 바로 쓴다."""
+    arr = np.asarray(arr, np.float64).reshape(-1, 2)
+    n = len(arr)
+    poly = QPolygonF(n)
+    if n:
+        ptr = poly.data()
+        ptr.setsize(16 * n)
+        np.frombuffer(ptr, np.float64).reshape(n, 2)[:] = arr
+    return poly
+
+
+mask_bbox = maskops.mask_bbox
+
+
+def bbox_contours(mask, bb):
+    """경계 상자 안에서만 바깥 외곽선을 딴다 → [(N,1,2) int32] (이미지 좌표)."""
+    if bb is None:
+        return []
+    x0, y0, x1, y1 = bb
+    roi = np.ascontiguousarray(mask[y0:y1, x0:x1]).view(np.uint8)
+    cs, _ = cv2.findContours(roi, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE, offset=(x0, y0))
+    return [cc for cc in cs if len(cc) >= 3]
+
+
+def contour_polys(contours, eps=0.0):
+    """외곽선 → QPolygonF (픽셀 중심 +0.5). eps>0 이면 그만큼 단순화 (축소 화면에서 안 보이는 점을 덜어 냄)."""
+    out = []
+    for cc in contours:
+        if eps > 0:
+            cc = cv2.approxPolyDP(cc, eps, True)
+        if len(cc) >= 2:
+            out.append(qpolygon(cc.reshape(-1, 2) + 0.5))
+    return out
+
+
+def _argb(c, a):
+    """Format_ARGB32 한 픽셀 (메모리 순서 B,G,R,A 인 little-endian uint32)."""
+    return np.uint32(c.blue() | (c.green() << 8) | (c.red() << 16) | (int(a) << 24))
+
+
 class MaskCanvas(QWidget):
     editBegan = pyqtSignal()          # 마스크를 바꾸기 직전 (undo 스냅샷용)
-    edited = pyqtSignal()             # 마스크가 바뀐 뒤
+    edited = pyqtSignal()             # 마스크가 바뀐 뒤 — 직전 편집이 더하기였으면 last_add=True (구멍 자동 채우기용)
     instancePicked = pyqtSignal(int)  # 선택 도구로 인스턴스를 고름 (-1 = 빈 곳)
     cursorMoved = pyqtSignal(int, int)
     message = pyqtSignal(str)
@@ -61,7 +105,17 @@ class MaskCanvas(QWidget):
         self.poly_pts = []
         self._overlay = None
         self._overlay_buf = None
-        self._contours = []
+        self._overlay32 = None    # _overlay_buf 를 (H, W) uint32 로 본 것
+        self._contours = []       # 인스턴스별 외곽선 [(N,1,2) int32]
+        self._poly_cache = []     # 인스턴스별 (단순화 eps, [QPolygonF]) — 배율이 바뀌거나 외곽선이 바뀔 때만 다시 만든다
+        self._bboxes = []         # 인스턴스별 경계 상자 (오버레이·외곽선을 그 안에서만 계산)
+        self._view_cache = None   # (scale, brighten) → 축소해 둔 표시용 이미지
+        self._sam_cache = None    # (제안 마스크 id, QImage, [QPolygonF])
+        self._contour_timer = QTimer(self)
+        self._contour_timer.setSingleShot(True)
+        self._contour_timer.setInterval(CONTOUR_DELAY_MS)
+        self._contour_timer.timeout.connect(self._refresh_current_contours)
+        self.last_add = False     # 직전 편집이 더하기(붓·다각형·SAM 추가)였는지
         self._drag = None
         self._last_pt = None
         self._tip = None          # 보정된 펜 끝 (이미지 좌표, float). 커서에 끈으로 묶여 끌려온다
@@ -94,9 +148,23 @@ class MaskCanvas(QWidget):
         img = self.img
         if self.brighten:
             img = cv2.convertScaleAbs(img, alpha=BRIGHT_GAIN)   # 밝기 × BRIGHT_GAIN (255 에서 자름)
-        rgb = np.ascontiguousarray(cv2.cvtColor(img, cv2.COLOR_BGR2RGB))
-        h, w = rgb.shape[:2]
-        self.qimg = QImage(rgb.data, w, h, 3 * w, QImage.Format_RGB888).copy()
+        bgra = np.ascontiguousarray(cv2.cvtColor(img, cv2.COLOR_BGR2BGRA))   # RGB32 가 그리기 가장 빠르다
+        h, w = bgra.shape[:2]
+        self._disp = bgra
+        self.qimg = QImage(bgra.data, w, h, 4 * w, QImage.Format_RGB32)
+        self._view_cache = None
+
+    def _view_image(self):
+        """축소 표시용 이미지. 매번 큰 원본을 부드럽게 줄이면 느려서 배율마다 한 번만 cv2 로 줄여 둔다."""
+        if self.scale >= 1.0:
+            return None
+        h, w = self._disp.shape[:2]
+        tw, th = max(1, int(round(w * self.scale))), max(1, int(round(h * self.scale)))
+        key = (tw, th, id(self._disp))
+        if self._view_cache is None or self._view_cache[0] != key:
+            small = np.ascontiguousarray(cv2.resize(self._disp, (tw, th), interpolation=cv2.INTER_AREA))
+            self._view_cache = (key, QImage(small.data, tw, th, 4 * tw, QImage.Format_RGB32), small)
+        return self._view_cache[1]
 
     def set_brighten(self, on):
         self.brighten = bool(on)
@@ -123,31 +191,91 @@ class MaskCanvas(QWidget):
         self.rebuild()
 
     def rebuild(self):
-        """오버레이 이미지와 외곽선 캐시를 다시 만든다."""
+        """오버레이 이미지와 외곽선 캐시를 다시 만든다 (인스턴스마다 경계 상자 안에서만 계산)."""
+        self._contour_timer.stop()
         if self.img is None:
             self._overlay = None
             self._contours = []
+            self._bboxes = []
             self.update()
             return
         h, w = self.img.shape[:2]
-        buf = np.zeros((h, w, 4), np.uint8)  # BGRA (Format_ARGB32, little-endian)
-        self._contours = []
-        for i, inst in enumerate(self.instances):
-            c = class_color(inst.cls)
-            a = self.fill_alpha * (1.35 if i == self.current else 0.8)
-            m = inst.mask
-            buf[m, 0] = c.blue()
-            buf[m, 1] = c.green()
-            buf[m, 2] = c.red()
-            buf[m, 3] = int(255 * min(1.0, a))
-            cs, _ = cv2.findContours(m.astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-            self._contours.append([QPolygonF([QPointF(float(x) + 0.5, float(y) + 0.5) for x, y in cc.reshape(-1, 2)])
-                                   for cc in cs if len(cc) >= 3])
-        self._overlay_buf = buf
-        self._overlay = QImage(buf.data, w, h, 4 * w, QImage.Format_ARGB32)
+        if self._overlay_buf is None or self._overlay_buf.shape[:2] != (h, w):
+            self._overlay_buf = np.zeros((h, w, 4), np.uint8)  # BGRA (Format_ARGB32, little-endian)
+            self._overlay32 = self._overlay_buf.view(np.uint32).reshape(h, w)
+        self._bboxes = [mask_bbox(inst.mask) for inst in self.instances]
+        self._bbox_ids = [id(inst.mask) for inst in self.instances]
+        self._contours = [bbox_contours(inst.mask, bb) for inst, bb in zip(self.instances, self._bboxes)]
+        self._poly_cache = [None] * len(self._contours)
+        self._paint_overlay((0, 0, w, h))
         if self.tool == 'vertex' and not self._vert_self_edit:
             self._trace_vertices()
         self.update()
+
+    def instance_bboxes(self):
+        """인스턴스별 경계 상자 (실행 취소 스냅샷·면적용). 캔버스가 마지막으로 본 마스크 객체와 다르면 그 칸은 None
+        (호출하는 쪽이 직접 다시 잰다). 마스크를 제자리에서 바꾼 뒤에는 반드시 rebuild()/set_instances() 를 부른다."""
+        ok = len(self._bboxes) == len(self.instances) == len(getattr(self, '_bbox_ids', ()))
+        return [bb if ok and self._bbox_ids[i] == id(inst.mask) else None
+                for i, (inst, bb) in enumerate(zip(self.instances, self._bboxes if ok else [None] * len(self.instances)))]
+
+    def instance_areas(self):
+        """인스턴스별 면적 (경계 상자 안만 센다)."""
+        out = []
+        for inst, bb in zip(self.instances, self.instance_bboxes()):
+            if bb is None:
+                bb = mask_bbox(inst.mask)
+            out.append(0 if bb is None else int(np.count_nonzero(inst.mask[bb[1]:bb[3], bb[0]:bb[2]])))
+        return out
+
+    def _paint_overlay(self, rect):
+        """rect=(x0, y0, x1, y1) 안의 채움 오버레이를 다시 칠한다. 뒤 인스턴스가 앞을 덮는다 (예전과 같음)."""
+        x0, y0, x1, y1 = rect
+        o32 = self._overlay32
+        o32[y0:y1, x0:x1] = 0
+        for i, (inst, bb) in enumerate(zip(self.instances, self._bboxes)):
+            if bb is None:
+                continue
+            ax0, ay0, ax1, ay1 = max(x0, bb[0]), max(y0, bb[1]), min(x1, bb[2]), min(y1, bb[3])
+            if ax0 >= ax1 or ay0 >= ay1:
+                continue
+            a = self.fill_alpha * (1.35 if i == self.current else 0.8)
+            np.copyto(o32[ay0:ay1, ax0:ax1], _argb(class_color(inst.cls), 255 * min(1.0, a)),
+                      where=inst.mask[ay0:ay1, ax0:ax1])
+        h, w = o32.shape
+        self._overlay = QImage(self._overlay_buf.data, w, h, 4 * w, QImage.Format_ARGB32)  # 새 객체 = 새 cacheKey
+
+    def _brush_stroke(self, p0, p1, add):
+        """붓 한 구간을 칠하고 칠한 사각형만 갱신. 외곽선은 타이머로 모아서 다시 딴다."""
+        inst = self.instances[self.current]
+        maskops.brush(inst.mask, p0, p1, self.brush_radius, add)
+        r = self.brush_radius + 2
+        w, h = self.image_size()
+        rect = (max(0, min(p0[0], p1[0]) - r), max(0, min(p0[1], p1[1]) - r),
+                min(w, max(p0[0], p1[0]) + r + 1), min(h, max(p0[1], p1[1]) + r + 1))
+        if rect[0] >= rect[2] or rect[1] >= rect[3]:
+            return
+        if len(self._bboxes) != len(self.instances) or self._overlay32 is None:
+            self.rebuild()
+            return
+        bb = self._bboxes[self.current]
+        if add:   # 더하기: 상자를 넓힌다 (빼기는 상자를 그대로 둬도 안전 — 조금 넓을 뿐)
+            self._bboxes[self.current] = rect if bb is None else (min(bb[0], rect[0]), min(bb[1], rect[1]),
+                                                                 max(bb[2], rect[2]), max(bb[3], rect[3]))
+        self._paint_overlay(rect)
+        if not self._contour_timer.isActive():
+            self._contour_timer.start()
+        self.update()
+
+    def _refresh_current_contours(self):
+        self._contour_timer.stop()
+        i = self.current
+        if 0 <= i < len(self.instances) and len(self._contours) == len(self.instances):
+            bb = mask_bbox(self.instances[i].mask)
+            self._bboxes[i] = bb
+            self._contours[i] = bbox_contours(self.instances[i].mask, bb)
+            self._poly_cache[i] = None
+            self.update()
 
     # ------------------------------------------------------------ 좌표
     def fit(self):
@@ -257,6 +385,7 @@ class MaskCanvas(QWidget):
         else:
             inst.mask &= ~region
         self.rebuild()
+        self.last_add = bool(add)
         self.edited.emit()
 
     def cancel_polygon(self):
@@ -274,6 +403,7 @@ class MaskCanvas(QWidget):
         inst = self._ensure_instance()
         maskops.fill_polygon(inst.mask, pts, add)
         self.rebuild()
+        self.last_add = bool(add)
         self.edited.emit()
 
     # ------------------------------------------------------------ SAM2 프롬프트
@@ -293,6 +423,7 @@ class MaskCanvas(QWidget):
         """앱이 SAM predict 결과를 넣는다 (None 이면 제안 없음)."""
         self.sam_proposal = None if mask is None else np.asarray(mask, bool)
         self.sam_score = float(score)
+        self._sam_cache = None
         self.update()
 
     def sam_undo_point(self):
@@ -325,6 +456,7 @@ class MaskCanvas(QWidget):
         n = int(self.sam_proposal.sum())
         self.clear_sam(emit=False)
         self.rebuild()
+        self.last_add = mode != 'sub'
         self.edited.emit()
         self.message.emit(f'SAM {"교체" if mode == "replace" else "빼기" if mode == "sub" else "추가"}: {n:,}px')
         return True
@@ -356,6 +488,7 @@ class MaskCanvas(QWidget):
             self.rebuild()
         finally:
             self._vert_self_edit = False
+        self.last_add = False
         self.edited.emit()
 
     def _nearest_vertex(self, wpos, radius=VERTEX_GRAB_PX):
@@ -466,12 +599,13 @@ class MaskCanvas(QWidget):
                 add = False
             self.editBegan.emit()
             inst = self._ensure_instance()
-            maskops.brush(inst.mask, (x, y), (x, y), self.brush_radius, add)
             self._drag = add
             self._last_pt = (x, y)
             q = self.to_img(QPointF(e.pos()))
             self._tip = (q.x(), q.y())
-            self.rebuild()
+            if len(self._bboxes) != len(self.instances):
+                self.rebuild()   # 방금 새 인스턴스를 만들었으면 캐시를 맞춘다
+            self._brush_stroke((x, y), (x, y), add)
             return
         if self.tool == 'polygon':
             if not add:
@@ -544,9 +678,8 @@ class MaskCanvas(QWidget):
         if self._drag is not None and 0 <= self.current < len(self.instances):
             if self._pull_tip(e.pos()):
                 tx, ty = self._tip_xy()
-                maskops.brush(self.instances[self.current].mask, self._last_pt, (tx, ty), self.brush_radius, self._drag)
+                self._brush_stroke(self._last_pt, (tx, ty), self._drag)
                 self._last_pt = (tx, ty)
-                self.rebuild()
             else:
                 self.update()  # 끈 안에서 움직임: 칠하지 않고 끈·원만 다시 그림
         elif self._sam_box_drag is not None:
@@ -572,8 +705,9 @@ class MaskCanvas(QWidget):
         if self._drag is not None:
             if self.smoothing > 0 and 0 <= self.current < len(self.instances):
                 x, y = self._img_xy(e.pos())  # 펜 끝 → 뗀 지점까지 이어 마무리 (catch-up on stroke end)
-                maskops.brush(self.instances[self.current].mask, self._last_pt, (x, y), self.brush_radius, self._drag)
-                self.rebuild()
+                self._brush_stroke(self._last_pt, (x, y), self._drag)
+            self._refresh_current_contours()
+            self.last_add = bool(self._drag)
             self._drag = None
             self._last_pt = None
             self._tip = None
@@ -643,27 +777,51 @@ class MaskCanvas(QWidget):
             return
         w, h = self.image_size()
         target = QRectF(self.offset.x(), self.offset.y(), w * self.scale, h * self.scale)
-        p.setRenderHint(QPainter.SmoothPixmapTransform, self.scale < 1.0)
-        p.drawImage(target, self.qimg)
+        small = self._view_image()
+        if small is not None:   # 축소: 미리 줄여 둔 이미지를 그대로 찍는다
+            p.drawImage(QPointF(self.offset.x(), self.offset.y()), small)
+        else:                   # 확대: 화면에 보이는 부분만 원본에서 잘라 그린다
+            self._draw_visible(p, self.qimg)
         if self.show_fill and self._overlay is not None:
-            p.drawImage(target, self._overlay)
-        p.setRenderHint(QPainter.Antialiasing, True)
-        if self.show_outline:
-            for i, polys in enumerate(self._contours):
+            p.setRenderHint(QPainter.SmoothPixmapTransform, self.scale < 1.0)
+            if self.scale < 1.0:
+                p.drawImage(target, self._overlay)
+            else:
+                self._draw_visible(p, self._overlay)
+        if self.show_outline and self._contours:
+            # 외곽선은 이미지 좌표 그대로 두고 변환만 건다 (점마다 화면 좌표로 바꾸지 않음). 선 굵기는 cosmetic 이라 그대로.
+            p.save()
+            # 붓질·이동 중에는 매끈한 선(antialiasing)을 잠시 끈다 — 외곽선 그리기 비용의 대부분
+            p.setRenderHint(QPainter.Antialiasing, self._drag is None and self._pan_start is None)
+            eps = round(0.5 / self.scale, 2) if self.scale < 1.0 else 0.0   # 화면 반 픽셀보다 작은 굴곡은 안 보인다
+            p.translate(self.offset)
+            p.scale(self.scale, self.scale)
+            p.setBrush(Qt.NoBrush)
+            view = self._visible_img_rect()
+            for i in range(len(self._contours)):
+                bb = self._bboxes[i] if i < len(self._bboxes) else None
+                if bb is not None and (bb[2] < view[0] or bb[0] > view[2] or bb[3] < view[1] or bb[1] > view[3]):
+                    continue   # 화면 밖 인스턴스
+                pc = self._poly_cache[i]
+                if pc is None or pc[0] != eps:
+                    pc = self._poly_cache[i] = (eps, contour_polys(self._contours[i], eps))
+                polys = pc[1]
                 c = class_color(self.instances[i].cls)
                 if i == self.current:
                     pen = QPen(QColor(255, 255, 255), 2.5)
                     pen.setCosmetic(True)
                     p.setPen(pen)
                     for poly in polys:
-                        p.drawPolygon(self._map(poly))
+                        p.drawPolygon(poly)
                     pen = QPen(c, 1.2)
                 else:
                     pen = QPen(c, 1.5)
                 pen.setCosmetic(True)
                 p.setPen(pen)
                 for poly in polys:
-                    p.drawPolygon(self._map(poly))
+                    p.drawPolygon(poly)
+            p.restore()
+        p.setRenderHint(QPainter.Antialiasing, True)
         if self.poly_pts:
             cutting = self.tool == 'cut'
             col = QColor(255, 140, 0) if cutting else QColor(255, 255, 0)
@@ -714,20 +872,45 @@ class MaskCanvas(QWidget):
     def _map(self, poly):
         return QPolygonF([self.to_widget(q) for q in poly])
 
+    def _visible_img_rect(self):
+        """화면에 보이는 이미지 영역 (x0, y0, x1, y1), 이미지 좌표 float."""
+        a = self.to_img(QPointF(0, 0))
+        b = self.to_img(QPointF(self.width(), self.height()))
+        return a.x(), a.y(), b.x(), b.y()
+
+    def _draw_visible(self, p, qimg):
+        """확대했을 때 큰 이미지 전체 대신 보이는 부분만 잘라 그린다."""
+        w, h = self.image_size()
+        vx0, vy0, vx1, vy1 = self._visible_img_rect()
+        x0, y0 = max(0, int(np.floor(vx0))), max(0, int(np.floor(vy0)))
+        x1, y1 = min(w, int(np.ceil(vx1)) + 1), min(h, int(np.ceil(vy1)) + 1)
+        if x0 >= x1 or y0 >= y1:
+            return
+        src = QRectF(x0, y0, x1 - x0, y1 - y0)
+        dst = QRectF(self.offset.x() + x0 * self.scale, self.offset.y() + y0 * self.scale,
+                     (x1 - x0) * self.scale, (y1 - y0) * self.scale)
+        p.drawImage(dst, qimg, src)
+
     def _paint_sam(self, p, target):
         if self.sam_proposal is not None:
-            h, w = self.sam_proposal.shape
-            buf = np.zeros((h, w, 4), np.uint8)
-            buf[self.sam_proposal] = (255, 230, 0, 110)  # BGRA: 청록
-            p.drawImage(target, QImage(buf.data, w, h, 4 * w, QImage.Format_ARGB32))
-            cs, _ = cv2.findContours(self.sam_proposal.astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+            if self._sam_cache is None or self._sam_cache[0] is not self.sam_proposal:   # 제안이 바뀔 때만 만든다
+                h, w = self.sam_proposal.shape
+                buf = np.zeros((h, w), np.uint32)
+                np.copyto(buf, np.uint32(255 | (230 << 8) | (110 << 24)), where=self.sam_proposal)  # BGRA: 청록
+                self._sam_cache = (self.sam_proposal, QImage(buf.data, w, h, 4 * w, QImage.Format_ARGB32), buf,
+                                   contour_polys(bbox_contours(self.sam_proposal, mask_bbox(self.sam_proposal))))
+            _, qi, _, polys = self._sam_cache
+            p.drawImage(target, qi)
             pen = QPen(QColor(0, 230, 255), 2)
             pen.setCosmetic(True)
+            p.save()
+            p.translate(self.offset)
+            p.scale(self.scale, self.scale)
             p.setPen(pen)
             p.setBrush(Qt.NoBrush)
-            for cc in cs:
-                if len(cc) >= 3:
-                    p.drawPolygon(self._map(QPolygonF([QPointF(float(x) + 0.5, float(y) + 0.5) for x, y in cc.reshape(-1, 2)])))
+            for poly in polys:
+                p.drawPolygon(poly)
+            p.restore()
         box = self.sam_box
         if self._sam_box_drag is not None:
             (x0, y0), (x1, y1) = self._sam_box_drag
@@ -750,12 +933,16 @@ class MaskCanvas(QWidget):
     def _paint_vertices(self, p):
         pen = QPen(QColor(0, 230, 255), 1.5)
         pen.setCosmetic(True)
+        off = np.array([self.offset.x(), self.offset.y()])
+        W, H = self.width(), self.height()
         for pi, poly in enumerate(self.vert_polys):
-            pts = [self.to_widget(QPointF(x, y)) for x, y in poly]
+            wp = poly * self.scale + off
             p.setPen(pen)
             p.setBrush(Qt.NoBrush)
-            p.drawPolygon(QPolygonF(pts))
-            for j, q in enumerate(pts):
+            p.drawPolygon(qpolygon(wp))
+            vis = np.nonzero((wp[:, 0] > -8) & (wp[:, 0] < W + 8) & (wp[:, 1] > -8) & (wp[:, 1] < H + 8))[0]
+            for j in vis.tolist():   # 화면 안의 점만 그린다
+                q = QPointF(*wp[j])
                 active = (self._vert_drag == (pi, j)) or (self._vert_drag is None and self._vert_hover == (pi, j))
                 p.setPen(QPen(QColor(255, 255, 255), 1))
                 p.setBrush(QBrush(QColor(255, 60, 255) if active else QColor(0, 230, 255)))

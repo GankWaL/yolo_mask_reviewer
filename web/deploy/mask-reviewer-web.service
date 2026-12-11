@@ -1,0 +1,23 @@
+# /etc/systemd/system/mask-reviewer-web.service — 마스크 검수 웹 (여러 작업자가 브라우저로 각자 프로젝트 검수, :8785)
+#   sudo cp ~/mask-reviewer-web/web/deploy/mask-reviewer-web.service /etc/systemd/system/
+#   sudo systemctl daemon-reload && sudo systemctl enable --now mask-reviewer-web
+# 코드는 배포 전용 폴더 ~/mask-reviewer-web (web/deploy/deploy.sh 가 채움). 개인 git 작업 사본(~/jhw/…)과 섞지 않는다.
+#   로그: journalctl -u mask-reviewer-web -f
+# SAM(클릭 선택·자동 라벨)은 dxr-data-hub-model(127.0.0.1:8782)을 같이 쓴다. 그 서비스가 꺼져 있어도 검수·편집은 그대로 된다.
+[Unit]
+Description=마스크 검수 웹 (~/mask-reviewer-web, :8785)
+After=network-online.target remote-fs.target
+Wants=network-online.target
+
+[Service]
+User=dxr-core-desktop
+WorkingDirectory=/home/dxr-core-desktop/mask-reviewer-web/web/backend
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/home/dxr-core-desktop/mask-reviewer-web/web/backend/.venv/bin/python -m mrweb
+Restart=on-failure
+RestartSec=10
+# 작업자 저장은 파일을 임시 이름으로 쓴 뒤 바꿔 넣는다. 끌 때 진행 중인 자동 라벨은 jobs.json 에 남아 다시 켜면 이어서 한다.
+TimeoutStopSec=20
+
+[Install]
+WantedBy=multi-user.target

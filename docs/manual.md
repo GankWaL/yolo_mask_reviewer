@@ -17,7 +17,26 @@ python3 -m mask_reviewer export DATASET OUT --status ok --val 0.1   # GUI 없이
 python3 -m mask_reviewer propagate DATASET [--codes A,B] [--max-exemplars 3]   # GUI 없이 SAM2 대표 전파
 python3 -m mask_reviewer propagate-holes DATASET [--codes A,B] [--no-refine]   # GUI 없이 대표 구멍 전파 (정합 + SAM2 다듬기)
 python3 -m mask_reviewer rescore DATASET   # 기존 자동 라벨의 원본 대비 변화량(diff) 소급 계산 (툴을 닫고 실행)
+python3 -m mask_reviewer import SRC OUT [--labels-dir LABELS]          # 이미지 폴더(+라벨 폴더) → 검수 데이터셋
+python3 -m mask_reviewer upload SRC --server http://서버:8785 [--name 이름]   # 폴더를 검수 웹 서버로 올리기
 ```
+
+### 이미지 폴더 가져오기 (파일 → 이미지 폴더 가져오기…, Ctrl+Shift+O, 2026-12-08)
+`images/` 가 없는 폴더(이미지만 든 폴더, YOLO 학습 폴더 등)를 검수 데이터셋 형식으로 바꾸고 바로 연다. 웹·CLI 와 같은 변환(`folder_import.py`)이다.
+- `데이터셋 열기…` 로 `images/` 가 없는 폴더를 고르면 변환할지 묻는다.
+- 원본 라벨: 옆에서 찾기(같은 이름 txt · 경로의 images → labels · masks/) / 라벨 폴더 지정 / 안 가져옴.
+  `images/` 를 골랐는데 옆에 `labels/` 가 있으면 라벨 폴더로 미리 넣는다. 짝지은 수·라벨 없는 이미지·예시가 "살펴보기" 에 보인다.
+- 클래스 이름은 폴더의 `dataset.yaml`·`data.yaml`·`classes.txt` 등에서 찾아 채운다. 비우면 번호를 이름으로 쓴다.
+- 만들 폴더 기본값은 옆의 `<이름>_ds`. 원본은 바꾸지 않는다 (이미지는 기본 링크).
+- train/val 나눔은 `manifest.csv` 의 `split` 열에 남는다.
+
+### 서버로 보내기 (파일 → 서버로 보내기…, 2026-12-08)
+작업할 폴더(기본: 지금 연 데이터셋)를 검수 웹 서버([web.md](web.md))로 올려 웹에서 이어 작업한다.
+- 서버 주소(검수 웹 주소, 예 `http://서버:8785`)와 내 이름은 한 번 적으면 기억한다. "연결 확인" 으로 서버의 어느 폴더에 놓이는지 보인다.
+- **검수 결과도 같이**: `labels_reviewed/`·`labels_auto/`·`review_state.json` 을 같이 보내 이 PC 에서 하던 판정·편집본을 서버에서 이어 한다.
+- 링크로 된 이미지도 실제 파일로 보낸다 (가리키는 파일이 없는 깨진 링크는 빼고 알려 줌).
+- 끊기거나 멈추면 같은 이름으로 다시 보내면 이미 받은 파일은 건너뛴다.
+- 서버에 같은 이름의 폴더가 이미 있으면 거절한다 — 다른 이름으로 보낸다.
 
 YOLO 학습 폴더(`images/train`, `images/val` 처럼 split 폴더로 나뉜 것, 예 `yolo26_dataset/train_class139`·`valid_class145`)도 그대로 열 수 있다 (2026-09-29).
 원본 라벨은 `labels/<split>/` 에서 읽고, 고치면 편집본은 데이터셋 루트의 `labels_reviewed/` 에 저장된다 (학습 폴더의 라벨은 바뀌지 않는다).
@@ -69,6 +88,10 @@ YOLO 학습 폴더(`images/train`, `images/val` 처럼 split 폴더로 나뉜 �
 목록에서 2개 이상 선택(Ctrl+클릭) 후 **선택 병합**(같은 물체에 박스 2개 유형), **조각 분리**(떨어진 조각을 각각 인스턴스로 — 물체 2개가 한 라벨인데 서로 떨어져 있을 때; 붙어 있으면 자르기 `K`),
 **GrabCut 보정** `G`(현재 마스크를 씨앗으로 색 분리 재계산; 먼저 브러시로 대충 덮고 누르면 경계가 정리됨),
 구멍 채우기, 최대 조각만, 가장자리 정리, 원본 라벨 복원. 되돌리기 Ctrl+Z / 다시 Ctrl+Shift+Z(Ctrl+Y).
+- **구멍 자동 채우기** (인스턴스 버튼 아래 체크, 2026-12-09): 붓·다각형·완드·SAM 으로 *더한* 직후 그 인스턴스의 막힌 구멍을 바로 채운다.
+  - 지우개·빼기로 낸 구멍은 그대로 둔다.
+  - 칠한 것과 같은 되돌리기 한 단계로 묶인다.
+  - 켬/끔은 기억된다(PC마다). 관통 구멍이 있는 부품(구멍 유지 저장)을 다룰 때는 끈다.
 
 **클래스를 제품코드에 맞추기** (클래스 = 제품코드 데이터셋, 2026-09-28) — 이미지의 제품코드(`제품코드 변경…` 으로 확정한 값)를 기준으로 한다.
 
@@ -92,7 +115,7 @@ YOLO 학습 폴더(`images/train`, `images/val` 처럼 split 폴더로 나뉜 �
 
 ## 검수 판정
 
-- `Space` 확정 + 다음, `X` 제외 + 다음, `W` 보류, `R` 대표 지정/해제. 이동 `A`/`D`, PgUp/PgDn.
+- `Space` 확정 + 다음, `X` 제외 + 다음, `W` 보류, `I` 경계 + 다음(클래스 분류가 애매함 — 웹 판에서 여럿이 모아 논의, docs/web.md), `R` 대표 지정/해제. 이동 `A`/`D`, PgUp/PgDn.
   왼쪽 목록에서 여러 장을 선택했으면 `Space`/`W`/`X` 가 선택 전부에 적용된다 (확인 창, 위 "일괄 조작").
 - 이미지를 옮기거나 판정하면 편집본이 자동 저장된다 (`Ctrl+S` 수동 저장).
 - 마스크를 손대지 않고 확정만 해도 된다 (내보낼 때 원본 라벨을 그대로 복사).

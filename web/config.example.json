@@ -1,0 +1,13 @@
+{
+  "listen_host": "0.0.0.0",
+  "listen_port": 8785,
+  "data_roots": ["~/jhw/data"],
+  "scan_depth": 3,
+  "projects_root": "~/jhw/review_projects",
+  "import_root": "",
+  "settings_editable": true,
+  "cache_dir": "~/.cache/mask-reviewer-web",
+  "model_url": "http://127.0.0.1:8782",
+  "model": "auto",
+  "model_prefs": ["sam2.1-large", "sam3", "sam2.1-base-plus", "sam2.1-small", "sam2.1-tiny"]
+}

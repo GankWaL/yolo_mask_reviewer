@@ -23,9 +23,10 @@ import yaml
 from . import maskops
 
 IMG_EXTS = ('.png', '.jpg', '.jpeg', '.bmp')
-STATUSES = ('pending', 'ok', 'reject')
-STATUS_LABEL = {'pending': '보류', 'ok': '확정', 'reject': '제외'}
-STATUS_MARK = {'pending': '·', 'ok': '✔', 'reject': '✖'}
+# discuss(경계): 클래스 분류가 애매해 여럿이 같이 보고 정할 이미지. 확정이 아니므로 내보내기 기본값(확정만)에 들지 않는다.
+STATUSES = ('pending', 'ok', 'reject', 'discuss')
+STATUS_LABEL = {'pending': '보류', 'ok': '확정', 'reject': '제외', 'discuss': '경계'}
+STATUS_MARK = {'pending': '·', 'ok': '✔', 'reject': '✖', 'discuss': '?'}
 REVIEWED_DIR = 'labels_reviewed'
 AUTO_DIR = 'labels_auto'
 STATE_FILE = 'review_state.json'
@@ -44,7 +45,33 @@ class Instance:
 
     @property
     def area(self):
-        return int(self.mask.sum())
+        return int(np.count_nonzero(self.mask))   # bool.sum() 보다 수십 배 빠름
+
+
+def pack_instances(instances, bboxes=None):
+    """실행 취소용 압축 스냅샷: 인스턴스마다 경계 상자만 잘라 비트로 묶는다 (전체 크기 bool 복사 대비 수십~수백 분의 1).
+    bboxes: 이미 아는 경계 상자 (x0, y0, x1, y1) 목록 (캔버스 것, 실제보다 넓어도 됨). None 인 칸은 직접 잰다."""
+    out = []
+    for k, inst in enumerate(instances):
+        bb = bboxes[k] if bboxes is not None and k < len(bboxes) else None
+        if bb is None:
+            bb = maskops.mask_bbox(inst.mask)
+        if bb is None:
+            out.append((inst.cls, inst.mask.shape, (0, 0, 0, 0), None))
+            continue
+        x0, y0, x1, y1 = bb
+        out.append((inst.cls, inst.mask.shape, (x0, y0, x1 - x0, y1 - y0), np.packbits(inst.mask[y0:y1, x0:x1])))
+    return out
+
+
+def unpack_instances(packed):
+    insts = []
+    for cls, shape, (x, y, w, h), bits in packed:
+        m = np.zeros(shape, bool)
+        if bits is not None:
+            m[y:y + h, x:x + w] = np.unpackbits(bits, count=w * h).reshape(h, w).astype(bool)
+        insts.append(Instance(cls, m))
+    return insts
 
 
 def load_dataset_yaml(root):
