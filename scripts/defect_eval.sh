@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # 결함 모델 하나를 test 셋들로 평가해 비교용 CSV 를 정해진 이름으로 남긴다 (2026-11-12).
-#   scripts/defect_eval.sh TAG WEIGHTS [--imgsz 640] [--tests "newtest oldtest"] [--device 0] [--ultralytics DIR] [--limit N]
+#   scripts/defect_eval.sh TAG WEIGHTS [--imgsz 640] [--tests "newtest oldtest"] [--device 0] [--ultralytics DIR] [--limit N] [--dump]
 #
 # TAG     : 결과 이름 (예: p23_20261108). CSV 안의 model 이름도 TAG.
 # WEIGHTS : .pt(ultralytics) / .onnx(현장 rov 후처리 재현) / unet:PATH / qtseg:PATH — eval_defects.py 와 같다.
@@ -9,17 +9,22 @@
 #             newtest = $NEWTEST (p23_tile640_20261108/test, 새 기준 라벨, 640 타일)
 #             oldtest = $OLDTEST (test_patch896_4cat_20261022, 10-21 기준 라벨, 896 패치)
 #             val     = $VALTEST (p23_tile640_20261108/val, best epoch 를 고른 셋이라 참고만)
+#             fieldtest = $FIELDTEST (p23_fieldnd_tile640_5cls_20261210/field_op/test, 현장 로봇 O·P 창, 12-09 기준 라벨, 640 타일)
 # --ultralytics DIR : ultralytics 사본이 필요한 모델(SLF-YOLO 등)이면 그 사본 경로를 PYTHONPATH 앞에 붙인다.
 # --limit N : 앞 N 장만 (돌아가는지 확인용). 결과 이름은 TAG_limitN 이 되어 실제 결과를 덮어쓰지 않는다.
+# --dump    : ① 에 프레임·인스턴스 덤프를 붙인다 → frames_<t>_<TAG>.csv, insts_<t>_<TAG>.csv (형식은 eval_defects.py 설명).
+#             덤프로 다시 센 프레임 미검·과검은 ①②③ 의 frame·ALL 행과 같다. seed 묶음·운영점·부트스트랩 요약은 scripts/defect_exp_summary.py.
+# RUNS (환경변수): 결과 폴더 (기본 $SLD/runs).
 #
 # test 하나마다 eval_defects.py 를 세 번 돈다 (결과는 RUNS/ 에):
 #   ① 4범주            eval_<t>_<TAG>.csv  + rates_<t>_<TAG>.csv            (로그 eval_<t>_<TAG>.log)
 #   ② 불량 유무(--agnostic) eval_agn_<t>_<TAG>.csv + rates_agn_<t>_<TAG>.csv   (로그 rates_agn_<t>_<TAG>.log)
 #   ③ 종류별, 검출 클래스 무관(--rates-anyclass) rates_anyclass_<t>_<TAG>.csv  (로그 rates_anyclass_<t>_<TAG>.log)
+# not_defect(5클래스)는 eval_defects.py 가 정답·검출에서 빼고 4범주로 센다. 단 .onnx 는 이름이 없어 검출 쪽은 못 뺀다 (eval_defects.py --nd-id 를 직접 써야 함).
 # 비교표·그림은 scripts/compare_defect_models.py 로 만든다.
 set -uo pipefail
 TAG=${1:?TAG}; W=${2:?WEIGHTS}; shift 2
-IMGSZ=640; TESTS="newtest oldtest"; DEVICE=0; ULT=; LIMIT=0
+IMGSZ=640; TESTS="newtest oldtest"; DEVICE=0; ULT=; LIMIT=0; DUMP=0
 while [ $# -gt 0 ]; do
   case $1 in
     --imgsz) IMGSZ=$2; shift 2 ;;
@@ -27,6 +32,7 @@ while [ $# -gt 0 ]; do
     --device) DEVICE=$2; shift 2 ;;
     --ultralytics) ULT=$2; shift 2 ;;
     --limit) LIMIT=$2; shift 2 ;;
+    --dump) DUMP=1; shift ;;
     *) echo "모르는 옵션: $1"; exit 2 ;;
   esac
 done
@@ -37,6 +43,7 @@ RUNS=${RUNS:-$SLD/runs}
 NEWTEST=${NEWTEST:-$SLD/p23_tile640_20261108/test}
 OLDTEST=${OLDTEST:-$SLD/test_patch896_4cat_20261022}
 VALTEST=${VALTEST:-$SLD/p23_tile640_20261108/val}
+FIELDTEST=${FIELDTEST:-$SLD/p23_fieldnd_tile640_5cls_20261210/field_op/test}
 export CUDA_DEVICE_ORDER=PCI_BUS_ID
 [ -n "$ULT" ] && export PYTHONPATH=$(readlink -f "$ULT")${PYTHONPATH:+:$PYTHONPATH}
 case $W in unet:*|qtseg:*) ;; *) [ -f "$W" ] || { echo "가중치 없음: $W"; exit 1; } ;; esac
@@ -49,13 +56,15 @@ for spec in $TESTS; do
     newtest) t=newtest; T=$NEWTEST ;;
     oldtest) t=oldtest; T=$OLDTEST ;;
     val) t=val; T=$VALTEST ;;
+    fieldtest) t=fieldtest; T=$FIELDTEST ;;
     *=*) t=${spec%%=*}; T=${spec#*=}; T=${T/#\~/$HOME} ;;   # 따옴표 안 ~ 도 풀어 준다
-    *) echo "모르는 test: $spec (newtest/oldtest/val 또는 이름=경로)"; exit 2 ;;
+    *) echo "모르는 test: $spec (newtest/oldtest/val/fieldtest 또는 이름=경로)"; exit 2 ;;
   esac
   [ -d "$T/images" ] || { echo "test 셋 없음: $T"; fail=1; continue; }
   M="$TAG=$W"; C="--imgsz $IMGSZ --device $DEVICE --limit $LIMIT"
+  D=; [ $DUMP = 1 ] && D="--dump-frames $RUNS/frames_${t}_$TAG.csv --dump-insts $RUNS/insts_${t}_$TAG.csv"
   echo "[defect_eval] $(date '+%T') $TAG × $t ($T) imgsz $IMGSZ"
-  $E "$T" "$M" $C --csv "$RUNS/eval_${t}_$TAG.csv" --rates "$RUNS/rates_${t}_$TAG.csv" > "$RUNS/eval_${t}_$TAG.log" 2>&1 || fail=1
+  $E "$T" "$M" $C --csv "$RUNS/eval_${t}_$TAG.csv" --rates "$RUNS/rates_${t}_$TAG.csv" $D > "$RUNS/eval_${t}_$TAG.log" 2>&1 || fail=1
   $E "$T" "$M" $C --agnostic --csv "$RUNS/eval_agn_${t}_$TAG.csv" --rates "$RUNS/rates_agn_${t}_$TAG.csv" > "$RUNS/rates_agn_${t}_$TAG.log" 2>&1 || fail=1
   $E "$T" "$M" $C --rates "$RUNS/rates_anyclass_${t}_$TAG.csv" --rates-anyclass > "$RUNS/rates_anyclass_${t}_$TAG.log" 2>&1 || fail=1
   grep -E '^ +ALL n=|\[frame\] +(ALL|defect) ' "$RUNS/eval_${t}_$TAG.log" "$RUNS/rates_agn_${t}_$TAG.log" | sed 's|.*/||'

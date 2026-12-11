@@ -29,7 +29,7 @@ import sys
 
 import numpy as np
 
-TEST_NAMES = {'newtest': '새 기준 test', 'oldtest': '저번 test', 'val': 'val'}
+TEST_NAMES = {'newtest': '새 기준 test', 'oldtest': '저번 test', 'val': 'val', 'fieldtest': '현장 test'}
 COLORS = ['#2878d0', '#7b52ae', '#ea6a35', '#2a9d6f', '#c9a227', '#d0457a', '#5b6b7a']
 
 

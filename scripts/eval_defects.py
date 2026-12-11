@@ -21,6 +21,23 @@ NMS)를 그대로 따른다. .pt 는 ultralytics predict (yolo26 은 NMS 없는 
                    인스턴스 단위 미검/과검(1−R, 1−P)은 본 CSV 의 R·P 그대로.
   --rates-anyclass 클래스별 행에서 검출 클래스를 묻지 않음 (1클래스 모델을 4범주 GT 로 나눠 보거나, 4범주 모델의 클래스 혼동을 미검에서 뺄 때).
 현장 ONNX 의 클래스 id 는 데이터셋 id 와 같은 순서(0 dirt … 4)로 본다 (클래스 수가 적으면 나머지는 없음으로).
+
+not_defect (2026-12-10): 이름이 'not_defect' 인 클래스(모델이 결함이 아니라고 배우는 과검 형상)는 결함이 아니므로 평가 전에 정답(test
+dataset.yaml 의 names)과 검출(모델 names; 이름이 없는 .onnx 는 --nd-id N)에서 빼고, 클래스 목록·표·CSV 에서도 뺀다. --agnostic 에서도
+defect 로 합치지 않는다. 그래서 5클래스 모델·test 도 4범주 기준 수치가 나온다. 뺀 수는 모델마다 로그 한 줄. --keep-not-defect 면 일반 클래스로 평가.
+
+프레임·인스턴스 덤프 (임계값을 사후에 바꿔 다시 세고, 프레임 짝 부트스트랩을 하기 위한 것; scripts/defect_exp_summary.py 가 읽는다):
+  --dump-frames OUT.csv  프레임(manifest frame 열)마다 한 줄 (모델이 여럿이면 model 열로 구분). 검출은 conf ≥ 0.001 전부, not_defect 제외.
+      model, frame, n_tiles, has_defect(not_defect 를 뺀 정답이 있으면 1), n_gt_<클래스>…, n_gt_nd(정답 not_defect 수),
+      max_conf(모든 결함 검출의 최고 conf, 없으면 0), max_conf_<클래스>…, n_det_03(conf ≥ 0.3 결함 검출 수),
+      max_conf_nd·n_nd_03(not_defect 검출의 최고 conf·conf ≥ 0.3 수; not_defect 를 안 빼면 0).
+      conf t 의 프레임 미검 = has_defect=1 이고 max_conf < t, 과검 = has_defect=0 이고 max_conf ≥ t. 같은 실행 --rates 의
+      level=frame·class=ALL 행(그리고 --agnostic·--rates-anyclass 실행의 같은 행)과 모든 conf 에서 건수가 같다.
+  --dump-insts OUT.csv   정답 인스턴스(not_defect 제외)마다 한 줄: model, frame, stem, cls, area_px(타일 픽셀),
+      matched_conf     같은 클래스 검출과의 평가 매칭(conf 내림차순 탐욕, 마스크 IoU ≥ 0.5)에서 짝이 된 검출의 conf, 없으면 0.
+                       conf t 에서 이 인스턴스가 tp ⇔ matched_conf ≥ t (--csv 의 클래스별 tp 와 같다).
+      matched_conf_any 클래스 무관 매칭(--agnostic 과 같은 규칙)에서 짝이 된 검출의 conf (--agnostic 실행의 tp 와 같다).
+      nd_conf          이 인스턴스와 IoU ≥ 0.5 인 not_defect 검출의 최고 conf (실결함을 not_defect 로 낸 것), 없으면 0.
 """
 import argparse
 import csv
@@ -123,7 +140,8 @@ class PtDetector:
             pass
         self.model = YOLO(path)
         self.imgsz, self.conf, self.device = imgsz, conf, device
-        self.nc = len(self.model.names)
+        self.names = self.model.names
+        self.nc = len(self.names)
 
     def __call__(self, gray):
         h, w = gray.shape[:2]
@@ -173,9 +191,9 @@ class QtsegDetector:
     def __init__(self, path, device, min_area=30):
         from qtseg.common import load_model, predict_probs, probs_to_instances
         self.device = f'cuda:{device}' if device != 'cpu' else 'cpu'
-        self.model, names = load_model(path, self.device)
+        self.model, self.names = load_model(path, self.device)
         self.img_size = self.model.qt_cfg['img_size']
-        self.nc = len(names)
+        self.nc = len(self.names)
         self.min_area = min_area
         self._predict, self._inst = predict_probs, probs_to_instances
 
@@ -232,17 +250,44 @@ def ap_from_matches(scores, tps, n_gt):
 
 
 IOUS = np.round(np.arange(0.5, 0.96, 0.05), 2)
+ND = 'not_defect'
 
 
-def evaluate(name, det, stems, img_dir, lbl_dir, names, conf_op, agnostic=False, collect=None):
-    """collect 에 리스트를 주면 패치마다 {'stem', 'gt': 클래스 집합, 'preds': [(cls, conf)]} 를 담는다 (compute_rates 용)."""
-    nc = len(names)
+def nd_ids(names):
+    """클래스 이름(dict id→이름 또는 리스트)에서 not_defect 의 id 집합."""
+    items = names.items() if isinstance(names, dict) else enumerate(names)
+    return {int(i) for i, n in items if str(n) == ND}
+
+
+def greedy_match(preds, gts):
+    """평가와 같은 매칭: preds [(cls, conf, mask)] 를 conf 내림차순(안정 정렬)으로 돌며 아직 안 쓴 정답 중 IoU 최대(≥ 0.5)와 짝.
+    반환: 정답마다 짝이 된 검출의 conf (없으면 0.0)."""
+    out = [0.0] * len(gts)
+    if not preds or not gts:
+        return out
+    ps = sorted(preds, key=lambda p: -p[1])
+    M = iou_matrix([p[2] for p in ps], gts)
+    used = set()
+    for i, p in enumerate(ps):
+        cand = [(M[i, j], j) for j in range(len(gts)) if j not in used and M[i, j] >= 0.5]
+        if cand:
+            j = max(cand)[1]
+            used.add(j); out[j] = p[1]
+    return out
+
+
+def evaluate(name, det, stems, img_dir, lbl_dir, names, conf_op, agnostic=False, collect=None, drop=None, dump=None):
+    """collect 에 리스트를 주면 패치마다 {'stem', 'gt': 클래스 집합, 'preds': [(cls, conf)]} 를 담는다 (compute_rates 용).
+    drop=(정답 id 집합, 검출 id 집합) 이면 그 클래스(not_defect)를 평가 전에 뺀다 (agnostic 변환·collect 보다 먼저).
+    dump 에 리스트를 주면 패치마다 덤프용 정보(정답 인스턴스의 매칭 conf, 검출 conf, not_defect)를 담는다 (dump_rows 용)."""
+    cls = list(names)
     # AP 용: 클래스·IoU 임계마다 (score, tp) 누적
-    recs = {c: {t: ([], []) for t in IOUS} for c in range(nc)}
-    n_gt = {c: 0 for c in range(nc)}
+    recs = {c: {t: ([], []) for t in IOUS} for c in cls}
+    n_gt = {c: 0 for c in cls}
     # P/R 용 (conf ≥ conf_op, IoU 0.5)
-    tp_op, fp_op, fn_op = {c: 0 for c in range(nc)}, {c: 0 for c in range(nc)}, {c: 0 for c in range(nc)}
+    tp_op, fp_op, fn_op = {c: 0 for c in cls}, {c: 0 for c in cls}, {c: 0 for c in cls}
     patch_ok, t_inf = 0, 0.0
+    n_drop = [0, 0, 0]                         # 뺀 정답, 뺀 검출(conf ≥ 0.001 전체), 그중 conf ≥ conf_op
     for k, s in enumerate(stems):
         gray = cv2.imread(os.path.join(img_dir, s + '.png'), cv2.IMREAD_GRAYSCALE)
         h, w = gray.shape[:2]
@@ -250,6 +295,15 @@ def evaluate(name, det, stems, img_dir, lbl_dir, names, conf_op, agnostic=False,
         t0 = time.time()
         preds = det(gray)
         t_inf += time.time() - t0
+        if dump is not None:
+            nd_gt_n = sum(1 for g in gt if drop and g[0] in drop[0])
+            nd_preds = [p for p in preds if drop and p[0] in drop[1]]
+        if drop:
+            n_drop[0] += sum(1 for g in gt if g[0] in drop[0])
+            n_drop[1] += sum(1 for p in preds if p[0] in drop[1])
+            n_drop[2] += sum(1 for p in preds if p[0] in drop[1] and p[1] >= conf_op)
+            gt = [g for g in gt if g[0] not in drop[0]]
+            preds = [p for p in preds if p[0] not in drop[1]]
         if agnostic:
             gt = [(0, m) for _, m in gt]
             preds = [(0, sc, m) for _, sc, m in preds]
@@ -260,7 +314,21 @@ def evaluate(name, det, stems, img_dir, lbl_dir, names, conf_op, agnostic=False,
         patch_ok += int(has_gt == has_pred)
         if collect is not None:
             collect.append({'stem': s, 'gt': {c for c, _ in gt}, 'preds': [(p[0], p[1]) for p in preds]})
-        for c in range(nc):
+        if dump is not None:
+            mc = [0.0] * len(gt)
+            for c in cls:
+                gi = [i for i, g in enumerate(gt) if g[0] == c]
+                for i, v in zip(gi, greedy_match([p for p in preds if p[0] == c], [gt[i][1] for i in gi])):
+                    mc[i] = v
+            ndc = [0.0] * len(gt)
+            if nd_preds and gt:
+                Mn = iou_matrix([p[2] for p in nd_preds], [g[1] for g in gt])
+                for j in range(len(gt)):
+                    ndc[j] = max([nd_preds[i][1] for i in range(len(nd_preds)) if Mn[i, j] >= 0.5], default=0.0)
+            dump.append({'stem': s, 'gt': [(g[0], int(g[1].sum())) for g in gt], 'mc': mc,
+                         'mc_any': greedy_match(preds, [g[1] for g in gt]), 'nd_conf': ndc,
+                         'preds': [(p[0], p[1]) for p in preds], 'nd_preds': [p[1] for p in nd_preds], 'n_gt_nd': nd_gt_n})
+        for c in cls:
             pc = sorted([p for p in preds if p[0] == c], key=lambda p: -p[1])
             gc = [g[1] for g in gt if g[0] == c]
             M = iou_matrix([p[2] for p in pc], gc) if pc and gc else np.zeros((len(pc), len(gc)), np.float32)
@@ -288,8 +356,10 @@ def evaluate(name, det, stems, img_dir, lbl_dir, names, conf_op, agnostic=False,
             fn_op[c] += len(gc) - len(used)
         if (k + 1) % 1000 == 0:
             print(f'  [{name}] {k + 1}/{len(stems)}', flush=True)
+    if drop:
+        print(f'  [{name}] {ND} 제외: 정답 {n_drop[0]}개 (id {sorted(drop[0])}) · 검출 {n_drop[1]}개 (id {sorted(drop[1])}, conf ≥ {conf_op} 는 {n_drop[2]}개)')
     rows = []
-    for c in range(nc):
+    for c in cls:
         ap50 = ap_from_matches(*recs[c][0.5], n_gt[c])
         aps = [ap_from_matches(*recs[c][t], n_gt[c]) for t in IOUS]
         ap = float(np.nanmean(aps)) if n_gt[c] else float('nan')
@@ -341,7 +411,7 @@ def compute_rates(name, records, frame_of, names, conf_op, confs=None, any_class
     units['frame'] = list(fr.values())
     rows = []
     for level, us in units.items():
-        for c in list(range(len(names))) + ['ALL']:
+        for c in list(names) + ['ALL']:
             pos = [(g, p) for g, p in us if (bool(g) if c == 'ALL' else c in g)]
             neg = [(g, p) for g, p in us if not g]                                   # 결함이 전혀 없는 단위
             other = [] if c == 'ALL' else [(g, p) for g, p in us if g and c not in g]  # 다른 클래스 결함만 있는 단위
@@ -375,6 +445,45 @@ def write_rates(path, rows):
     print('rates csv:', path)
 
 
+def dump_rows(name, recs, frame_of, names):
+    """evaluate(dump=…) 결과 → (프레임 행, 인스턴스 행). conf 는 float 그대로 (CSV 에 repr 로 써서 다시 읽어도 같은 값)."""
+    cn = [names[c] for c in names]
+    fr, inst = {}, []
+    for r in recs:
+        f = frame_of.get(r['stem'], r['stem'])
+        d = fr.setdefault(f, {'model': name, 'frame': f, 'n_tiles': 0, 'has_defect': 0,
+                              **{f'n_gt_{n}': 0 for n in cn}, 'n_gt_nd': 0, 'max_conf': 0.0,
+                              **{f'max_conf_{n}': 0.0 for n in cn}, 'n_det_03': 0, 'max_conf_nd': 0.0, 'n_nd_03': 0})
+        d['n_tiles'] += 1
+        d['n_gt_nd'] += r['n_gt_nd']
+        for (c, area), m, ma, nd in zip(r['gt'], r['mc'], r['mc_any'], r['nd_conf']):
+            d['has_defect'] = 1
+            if c in names:
+                d[f'n_gt_{names[c]}'] += 1
+            inst.append({'model': name, 'frame': f, 'stem': r['stem'], 'cls': names.get(c, c), 'area_px': area,
+                         'matched_conf': m, 'matched_conf_any': ma, 'nd_conf': nd})
+        for c, sc in r['preds']:
+            d['max_conf'] = max(d['max_conf'], sc)
+            if c in names:
+                k = f'max_conf_{names[c]}'
+                d[k] = max(d[k], sc)
+            d['n_det_03'] += int(sc >= 0.3)
+        for sc in r['nd_preds']:
+            d['max_conf_nd'] = max(d['max_conf_nd'], sc)
+            d['n_nd_03'] += int(sc >= 0.3)
+    return [fr[k] for k in sorted(fr)], inst
+
+
+def write_dump(path, rows, fields):
+    with open(path, 'w', newline='', encoding='utf-8') as f:
+        wr = csv.DictWriter(f, fieldnames=fields)
+        wr.writeheader(); wr.writerows(rows)
+    print('dump csv:', path, len(rows))
+
+
+INST_FIELDS = ['model', 'frame', 'stem', 'cls', 'area_px', 'matched_conf', 'matched_conf_any', 'nd_conf']
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('test')
@@ -387,10 +496,17 @@ def main():
     ap.add_argument('--agnostic', action='store_true', help='클래스를 무시하고 전부 defect 하나로 평가 (1클래스 모델 비교용)')
     ap.add_argument('--rates', default=None, help='패치·프레임 단위 미검율·과검율 CSV (conf 스윕 포함)')
     ap.add_argument('--rates-anyclass', action='store_true', help='--rates 의 클래스별 행에서 검출 클래스를 묻지 않음 (1클래스 모델을 4범주 GT 로 볼 때)')
+    ap.add_argument('--keep-not-defect', action='store_true', help='not_defect 를 빼지 않고 일반 클래스로 평가 (not_defect 자체의 AP 를 볼 때)')
+    ap.add_argument('--nd-id', type=int, default=None, help='이름이 없는 모델(.onnx)의 not_defect 클래스 id (없으면 not_defect 없음으로 봄)')
+    ap.add_argument('--dump-frames', default=None, help='프레임마다 정답 수·최고 conf CSV (위 설명)')
+    ap.add_argument('--dump-insts', default=None, help='정답 인스턴스마다 매칭된 검출 conf CSV (위 설명)')
     a = ap.parse_args()
+    dumping = bool(a.dump_frames or a.dump_insts)
 
     root = os.path.abspath(os.path.expanduser(a.test))
     names = dsmod.load_names(root)
+    gt_nd = set() if a.keep_not_defect else nd_ids(names)
+    names = {c: n for c, n in names.items() if c not in gt_nd}
     if a.agnostic:
         names = {0: 'defect'}
     img_dir, lbl_dir = os.path.join(root, 'images'), os.path.join(root, 'labels')
@@ -400,7 +516,8 @@ def main():
     print(f'{root}: {len(stems)} 패치, 클래스 {names}')
 
     all_rows, rate_rows = [], []
-    frame_of = load_frame_map(root, stems) if a.rates else {}
+    frame_of = load_frame_map(root, stems) if a.rates or dumping else {}
+    dump_fr, dump_in = [], []
     if a.rates:
         print(f'프레임 {len(set(frame_of[s] for s in stems))}')
     for spec in a.models:
@@ -416,7 +533,14 @@ def main():
             det = PtDetector(path, a.imgsz, 0.001, a.device)
         print(f'== {name}: {path} (클래스 {det.nc})', flush=True)
         recs = [] if a.rates else None
-        rows = evaluate(name, det, stems, img_dir, lbl_dir, names, a.conf, a.agnostic, collect=recs)
+        mnames = getattr(det, 'names', None)
+        pred_nd = set() if a.keep_not_defect else nd_ids(mnames) if mnames else {a.nd_id} if a.nd_id is not None else set()
+        drop = (gt_nd, pred_nd) if gt_nd or pred_nd else None
+        drecs = [] if dumping else None
+        rows = evaluate(name, det, stems, img_dir, lbl_dir, names, a.conf, a.agnostic, collect=recs, drop=drop, dump=drecs)
+        if dumping:
+            fr_rows, in_rows = dump_rows(name, drecs, frame_of, names)
+            dump_fr.extend(fr_rows); dump_in.extend(in_rows)
         all_rows.extend(rows)
         for r in rows:
             extra = f"  patch_acc {r['patch_acc']:.3f}  {r['ms_per_patch']:.1f} ms" if 'patch_acc' in r else ''
@@ -433,6 +557,12 @@ def main():
         print('csv:', a.csv)
     if a.rates:
         write_rates(a.rates, rate_rows)
+    if a.dump_frames:
+        cn = list(names.values())
+        write_dump(a.dump_frames, dump_fr, ['model', 'frame', 'n_tiles', 'has_defect'] + [f'n_gt_{n}' for n in cn] + ['n_gt_nd', 'max_conf']
+                   + [f'max_conf_{n}' for n in cn] + ['n_det_03', 'max_conf_nd', 'n_nd_03'])
+    if a.dump_insts:
+        write_dump(a.dump_insts, dump_in, INST_FIELDS)
 
 
 if __name__ == '__main__':

@@ -54,7 +54,7 @@ scripts/defect_train.sh DATA_YAML NAME [--device 0] [--imgsz 640] [--no-eval] [-
 | `--device` | `0` | 학습·평가 GPU 번호 하나 |
 | `--imgsz` | `640` | 학습·평가 입력 크기 |
 | `--no-eval` | 꺼짐 | 학습만 하고 평가는 하지 않음 |
-| `--tests` | `"newtest oldtest"` | 학습 뒤 평가할 test 셋 (`defect_eval.sh --tests` 와 같음). 이름은 학습 전에 확인한다 |
+| `--tests` | `"newtest oldtest"` | 학습 뒤 평가할 test 셋 (`defect_eval.sh --tests` 와 같음: 별칭 `newtest`·`oldtest`·`val`·`fieldtest` 또는 `이름=경로`). 이름은 학습 전에 확인한다 |
 | `--resume` | 꺼짐 | 멈춘 학습을 `RUNS/NAME/weights/last.pt` 에서 이어 감. `--` 뒤 인자 끝에 붙여도 이 옵션으로 받는다 |
 | `-- …` | 없음 | 뒤의 인자를 `train_defects.py` 에 그대로 붙인다. 아래 기본 설정보다 뒤에 오므로 같은 옵션이면 이쪽 값이 쓰인다 |
 
@@ -135,9 +135,10 @@ test 셋:
 | `newtest` | `p23_tile640_20261108/test` | 새 기준 test, 640 타일 5,499 / 프레임 823 |
 | `oldtest` | `test_patch896_4cat_20261022` | 저번 test, 896 패치 11,772 / 프레임 1,740 |
 | `val` | `p23_tile640_20261108/val` | 학습 val. best epoch 를 고른 셋이라 참고만 |
+| `fieldtest` | `p23_fieldnd_tile640_5cls_20261210/field_op/test` | 현장 로봇 O·P test, 640 타일 1,615 / 프레임 197. 기본 `--tests` 에는 없다 |
 | `이름=경로` | 직접 지정 | 그 `이름` 으로 결과 파일이 저장된다 |
 
-- `SLD` 는 환경변수(기본 `~/jhw/data/SL_defects`)이고, 바꾸면 `RUNS` 기본값과 별칭 경로가 모두 그 아래로 바뀐다. 별칭마다 `NEWTEST`·`OLDTEST`·`VALTEST` 로 경로만 바꿀 수도 있지만,
+- `SLD` 는 환경변수(기본 `~/jhw/data/SL_defects`)이고, 바꾸면 `RUNS` 기본값과 별칭 경로가 모두 그 아래로 바뀐다. 별칭마다 `NEWTEST`·`OLDTEST`·`VALTEST`·`FIELDTEST` 로 경로만 바꿀 수도 있지만,
   그러면 다른 test 결과가 같은 `newtest` 이름으로 저장돼 섞이므로 **새 test 는 `이름=경로` 로 이름을 따로 준다**.
 - `이름=경로` 의 폴더에는 `images/`·`labels/`·`dataset.yaml` 과, 프레임 지표용 `manifest.csv`(`stem`·`frame` 열)가 있어야 한다.
   manifest 가 없으면 파일 이름 끝의 `_x####_y####` 만 떼어 프레임으로 묶는데, 640 타일(`…_t0000_0000`)은 이 규칙에 맞지 않아 타일 하나가 프레임 하나로 세진다.
@@ -151,6 +152,8 @@ test 셋:
 | ② 불량 유무 | `--agnostic` | `eval_agn_<t>_<TAG>.csv`, `rates_agn_<t>_<TAG>.csv`, 로그 `rates_agn_<t>_<TAG>.log` | 종류를 묻지 않은 AP50 / 미검·과검 — **주 지표** |
 | ③ 종류별, 검출 종류 무관 | `--rates-anyclass` | `rates_anyclass_<t>_<TAG>.csv`, 로그 같은 이름 `.log` | 그 종류 결함을 다른 종류로라도 잡았으면 미검이 아닌 것으로 |
 
+- **not_defect 는 기본으로 뺀다.** 5클래스 test·모델이면 `eval_defects.py` 가 이름이 `not_defect` 인 클래스를 정답·검출에서 빼고 4범주로 센다 (`--agnostic` 에서도 결함으로 합치지 않는다). 뺀 수는 평가 로그에 `not_defect 제외: …` 한 줄.
+  not_defect 자체를 보려면 `eval_defects.py … --keep-not-defect`, 이름이 없는 `.onnx` 의 not_defect 검출을 빼려면 `eval_defects.py … --nd-id 4` 를 직접 돌린다 (`defect_eval.sh` 에는 두 옵션이 없다).
 - `rates_*.csv` 는 conf 0.05\~0.95(0.05 간격)를 모두 담는다. P·R·F1 은 conf 0.3(현장 rov 임계, `eval_defects.py` 기본)에서 잰다.
 - 화면에는 test 마다 시작 줄 `[defect_eval] 시각 TAG × test (경로) imgsz N` 과, 끝나면 4범주 ALL(AP50·P·R·F1)·불량 유무 ALL(AP50)·프레임 미검·과검(conf 0.3) 줄이 로그 파일 이름과 함께 나온다.
   프레임 미검·과검 줄은 여러 로그에서 나와 같은 값이 세 번 보인다.
@@ -192,7 +195,7 @@ python scripts/compare_defect_models.py "표시 이름=TAG[:모델명]" … --ou
 |---|---|---|
 | 모델 (여러 개) | (필수) | `표시 이름=TAG`. 한 CSV 에 모델이 여럿이면 `표시 이름=TAG:CSV 의 model 이름`. 첫 번째에 기준 모델(현재 1순위)을 둔다 |
 | `--out` | (필수) | 만들 md 경로. 있으면 덮어쓰고, 폴더가 없으면 만든다 |
-| `--tests` | `newtest oldtest` | 비교할 test 이름 (CSV 파일 이름의 `<t>`) |
+| `--tests` | `newtest oldtest` | 비교할 test 이름 (CSV 파일 이름의 `<t>`). 5클래스 모델은 `newtest fieldtest` |
 | `--conf` | `0.3` | §1 미검·과검, §5, 그림의 conf (현장 rov 임계). AP50·F1 은 바뀌지 않는다 (F1 은 평가 때 conf 0.3 으로 계산된 값) |
 | `--over` | `0.02 0.03 0.05 0.10` | "같은 과검에서 미검" 표의 과검 기준값 |
 | `--sweep` | `0.10 0.15 … 0.40` | conf 스윕 표에 보일 conf |
@@ -206,7 +209,7 @@ python scripts/compare_defect_models.py "표시 이름=TAG[:모델명]" … --ou
 
   | TAG | 모델 | test |
   |---|---|---|
-  | `p23_20261108` | A — yolo26s 640 Dice, 전수 검수 part2·3 학습 (현재 1순위) | newtest, oldtest |
+  | `p23_20261108` | A — yolo26s 640 Dice, 전수 검수 part2·3 학습 (현재 1순위) | newtest, oldtest, fieldtest |
   | `p23drop_20261108` | B — A 에서 part3 의 아주 작은 spot 을 뺀 학습 | newtest, oldtest |
   | `slf_20261110` | 현장 구조 SLF-YOLO 448 재학습 | newtest, oldtest |
   | `base_20261108` | 모델 둘(`y26s_640_dice`·`y26s_640_dice_plus`) — `:모델명` 필수. `eval_agn` 이 없어 불량 유무 AP50 은 `-` | newtest |

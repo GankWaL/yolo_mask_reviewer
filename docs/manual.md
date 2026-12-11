@@ -639,6 +639,7 @@ python scripts/defect_models.py --export-unet OUT.onnx --weights state.pt --hw 4
 ### 결함 모델 학습 → 평가 → 미검·과검 비교 (`scripts/defect_train.sh`, `defect_eval.sh`, `compare_defect_models.py`, 2026-11-12)
 
 옵션·출력 파일·표 읽는 법은 별도 매뉴얼 `docs/defect_model_scripts.md`, 데이터 준비부터의 실행 순서는 `~/jhw/data/SL_defects/docs/defect_train_eval_pipeline.md`.
+`--tests` 별칭에 `fieldtest`(`SL_defects/p23_fieldnd_tile640_5cls_20261210/field_op/test`, 현장 로봇 O·P 640 타일)가 더해졌다 (2026-12-10). `defect_train.sh`·`defect_eval.sh` 둘 다 받는다.
 
 ### 최종 검수 데이터셋으로 비교 모델 3종 일괄 학습 (`scripts/train_cat4_all.sh`, 2026-10-22)
 
@@ -687,6 +688,19 @@ conf 0.05\~0.95 스윕(0.05 간격) + 운영 임계 행을 CSV 로 낸다 (`full
   다른 클래스로 잡은 것은 그 클래스의 미검 + 잡힌 클래스의 혼동으로 센다.
 - `--rates-anyclass` 를 주면 클래스별 행에서도 검출 클래스를 묻지 않는다 (1클래스 모델을 4범주 GT 로 나눠 볼 때, 또는 두 수치의 차이로 클래스 혼동을 미검 쪽에서 볼 때;
   이때 클래스별 과검·혼동은 뜻이 없고 ALL 만 본다).
+
+**not_defect 제외** (2026-12-10): 이름이 `not_defect` 인 클래스(모델이 결함이 아니라고 배우는 과검 형상)는 평가 전에 정답과 검출에서 빼고, 클래스 목록·표·CSV 에서도 뺀다.
+그래서 5클래스 모델·test 도 4범주 기준 수치가 나오고, 4범주 모델·test 의 수치는 그대로다. `--agnostic` 에서도 defect 로 합치지 않는다.
+
+| 대상 | not_defect 를 찾는 곳 |
+|---|---|
+| 정답 | test 폴더 `dataset.yaml` 의 names |
+| 검출 (.pt 등 이름이 있는 모델) | 모델의 names |
+| 검출 (.onnx, 이름 없음) | `--nd-id N` 으로 준 클래스 id (안 주면 not_defect 없음으로 본다) |
+
+- 뺀 수는 모델마다 로그 한 줄로 남는다: `not_defect 제외: 정답 N개 (id …) · 검출 M개 (id …, conf ≥ 0.3 는 K개)`.
+- `--keep-not-defect` 를 주면 빼지 않고 일반 클래스로 평가한다 (not_defect 자체의 AP 를 볼 때).
+- `defect_eval.sh` 는 이 두 옵션을 넘기지 않는다. `.onnx` 5클래스 모델이나 `--keep-not-defect` 평가는 `eval_defects.py` 를 직접 돌린다.
 
 ```bash
 CUDA_DEVICE_ORDER=PCI_BUS_ID python scripts/eval_defects.py ~/jhw/data/SL_defects/test_fixed_20251222_20251224_patch896 \
