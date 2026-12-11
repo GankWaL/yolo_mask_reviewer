@@ -641,6 +641,31 @@ python scripts/defect_models.py --export-unet OUT.onnx --weights state.pt --hw 4
 옵션·출력 파일·표 읽는 법은 별도 매뉴얼 `docs/defect_model_scripts.md`, 데이터 준비부터의 실행 순서는 `~/jhw/data/SL_defects/docs/defect_train_eval_pipeline.md`.
 `--tests` 별칭에 `fieldtest`(`SL_defects/p23_fieldnd_tile640_5cls_20261210/field_op/test`, 현장 로봇 O·P 640 타일)가 더해졌다 (2026-12-10). `defect_train.sh`·`defect_eval.sh` 둘 다 받는다.
 
+### 결함 인스턴스 특징 군집도 (`scripts/defect_feature_cluster.py`, 2026-12-10)
+
+검수 확정 라벨(ok 창)의 결함 인스턴스마다 모델의 neck 특징을 뽑아 클래스별 2차원 군집도(t-SNE·UMAP)를 그린다. 클래스가 모델 특징에서 얼마나 갈리는지 보는 분석용이다.
+
+| 하위 명령 | 하는 일 | 출력 (`--out`) |
+|---|---|---|
+| `extract` | 인스턴스 → 모델 입력 크롭 → 헤드 직전 neck 특징(P3/P4/P5, 자국 마스크 가중 평균, 스케일별 L2 정규화) → 이어서 `embed` 까지 | `features.npz` + `embed` 출력 |
+| `embed` | `features.npz` → 표준화 → PCA(최대 50) → t-SNE·UMAP, seed·perplexity 만 바꿔 다시 그릴 때 | `embed.csv`(좌표 `tsne_x`·`tsne_y`·`umap_x`·`umap_y`), `metrics.csv`, `cluster_tsne.png`, `cluster_umap.png` |
+| `html` | 여러 모델의 `embed.csv` → 한 화면 비교 (모델 나란히, 버튼으로 t-SNE/UMAP 전환, 인터넷 없이 열림) | `cluster.html` |
+
+- 입력 `--src`(여러 개): 검수 폴더. manifest 에 `status` 열이 있으면 그것, 없으면 `review_state.json` 으로 ok 창만 쓴다. 라벨은 `labels_reviewed/` 있으면 그것, 없으면 `labels/`.
+  `also_in` 으로 짝지은 같은 창(O·P)은 한쪽만(P 쪽이 ok 면 P). 세트는 stem 접두(O_/F_/P_).
+- 모델 `--model 이름=경로`: `.pt` 는 창 그림에서 학습 타일 규칙대로 640 크롭(전처리 층 포함, GPU). `.onnx` 는 `--raw` 원본 프레임에서 896 크롭 → 448 축소(현장 rov 방식, CPU)이고, 헤드 직전 텐서를 출력에 더한 사본을 `--work` 에 저장해 돌린다.
+- `metrics.csv`: 클래스별 PCA 공간 k=10 최근접 이웃 중 같은 클래스 비율(`knn_same`)과 기대값, t-SNE·UMAP 평면의 같은 값, 실루엣. `--overlay DIR` 은 크롭 위에 폴리곤을 겹친 확인 그림 12장.
+- UMAP 은 `umap-learn` 이 필요하다 (`docs/install.md`).
+
+```bash
+lim.sh -m 8 -- python scripts/defect_feature_cluster.py extract --src F/1_* F/2_* … --raw F_raw/images --model rov13=segment_model.onnx --work SCRATCH --out OUT/rov13
+lim.sh -m 8 -g 1 -- python scripts/defect_feature_cluster.py extract --src F/1_* F/2_* … --model p23=RUNS/cat4_y26s_640_fn_dice_p23_20261108/weights/best.pt --device 0 --out OUT/p23
+python scripts/defect_feature_cluster.py embed OUT/p23 --seed 1 --out OUT/p23_seed1
+python scripts/defect_feature_cluster.py html OUT/rov13 OUT/p23 --out OUT/cluster.html
+```
+
+2026-12-10 `field_nd_review_20261207` 6개 폴더 1,791 인스턴스, rov 1.3 현장 ONNX · p23 → `SL_defects/analysis/feature_cluster_field_nd_20261210` (명령·수치는 그 폴더 `README.md`).
+
 ### 최종 검수 데이터셋으로 비교 모델 3종 일괄 학습 (`scripts/train_cat4_all.sh`, 2026-10-22)
 
 ```bash

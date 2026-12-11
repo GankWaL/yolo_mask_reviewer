@@ -39,6 +39,13 @@ pip install -r requirements-train.txt
 pip uninstall -y opencv-python opencv-python-headless && pip install --force-reinstall --no-deps "opencv-python-headless>=4.5,<5"
 ```
 
+결함 특징 군집도(`scripts/defect_feature_cluster.py`)의 UMAP 은 `umap-learn` 을 더 넣어야 한다 (학습 PC 환경에는 설치됨, `requirements-train.txt` 에는 없음).
+
+```bash
+conda activate yolo_mask_reviewer
+pip install umap-learn==0.6.0      # pynndescent 0.7.0 · numba 0.68.1 · llvmlite 0.50.0 이 딸려 온다. numpy(2.2.6)·scikit-learn(1.7.2)·scipy(1.15.3) 버전은 그대로
+```
+
 `scripts/*.sh` 는 `PY`(기본 `~/anaconda3/envs/yolo_mask_reviewer/bin/python`)로 이 환경의 파이썬을 직접 부르므로 cron 에서도 activate 없이 돈다. 다른 환경을 쓰려면 `PY=... scripts/field_autolabel.sh`.
 
 ## 4. 실행 확인
