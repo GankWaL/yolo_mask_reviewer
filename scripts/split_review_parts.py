@@ -23,7 +23,7 @@ import yaml
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from collect_review_subset import apply  # noqa: E402
-from split_by_category import NEW_NAMES, link_or_copy, read_csv, write_csv  # noqa: E402
+from split_by_category import link_or_copy, read_csv, write_csv  # noqa: E402
 
 
 def assign_parts(rows, n_parts, seed):
@@ -94,7 +94,7 @@ def main():
             parts_rows.append({'stem': s, 'frame': r.get('frame', ''), 'code': r['code'], 'part': p})
         write_csv(os.path.join(pdir, 'manifest.csv'), fields, prow)
         y = dict(base)
-        y.update(path=pdir, train='images', val='images', names={i: n for i, n in enumerate(NEW_NAMES)},
+        y.update(path=pdir, train='images', val='images',  # names 는 DS 의 것 그대로 (4범주·5클래스)
                  review_part_of=ds, images_from=img_src, part=p, parts=a.parts, seed=a.seed)
         with open(os.path.join(pdir, 'dataset.yaml'), 'w', encoding='utf-8') as f:
             yaml.safe_dump(y, f, allow_unicode=True, sort_keys=False)

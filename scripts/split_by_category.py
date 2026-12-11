@@ -27,6 +27,7 @@ import numpy as np
 import yaml
 
 NEW_NAMES = ['spot', 'waterstain', 'scratch', 'streak']
+NAMES5 = NEW_NAMES + ['not_defect']  # 현장 과검을 배우는 5번째 클래스 (검수 데이터 field_nd_review_20261207 부터)
 MAP = {'dirt': 'spot', 'waterstain': 'waterstain', 'scratch': 'scratch', 'waterflow': 'streak'}  # blackdot 은 크기 규칙
 GROUP_DIRS = {None: '0_no_defect', 'spot': '1_spot', 'waterstain': '2_waterstain', 'scratch': '3_scratch', 'streak': '4_streak', 'mixed': '5_mixed'}
 
@@ -51,6 +52,17 @@ def write_csv(path, fields, rows):
         wr = csv.DictWriter(f, fieldnames=fields)
         wr.writeheader()
         wr.writerows(rows)
+
+
+def ds_names(root):
+    """폴더의 dataset.yaml names 를 id 순 리스트로. 4범주(NEW_NAMES)·5클래스(NAMES5) 가 아니면 멈춘다."""
+    with open(os.path.join(root, 'dataset.yaml'), encoding='utf-8') as f:
+        names = yaml.safe_load(f).get('names')
+    if isinstance(names, dict):
+        names = [names[k] for k in sorted(names, key=int)]
+    if names not in (NEW_NAMES, NAMES5):
+        raise SystemExit(f'{root}/dataset.yaml names {names} — 4범주 {NEW_NAMES} 나 5클래스 {NAMES5} 여야 한다')
+    return list(names)
 
 
 def remap_label(lines, old_names, W, H, bd_split):

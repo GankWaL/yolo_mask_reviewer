@@ -33,7 +33,7 @@ sys.path.insert(0, HERE)
 sys.path.insert(0, os.path.dirname(HERE))
 from make_defect_patches import MASKING_ONNX, Masker, find_crop_positions, md5  # noqa: E402
 from mask_reviewer import maskops  # noqa: E402
-from split_by_category import NEW_NAMES, read_csv, write_csv  # noqa: E402
+from split_by_category import ds_names, read_csv, write_csv  # noqa: E402
 
 SPLITS = ('train', 'val', 'test')
 
@@ -137,7 +137,7 @@ def job(arg):
         os.replace(tmp, dst)
         with open(os.path.join(a.out, 'labels', split, stem + '.txt'), 'w', encoding='utf-8') as f:
             f.write(''.join(ln + '\n' for ln in lines))
-        cls = '+'.join(NEW_NAMES[c] for c in sorted(classes))
+        cls = '+'.join(a.names[c] for c in sorted(classes))
         rows.append(dict(stem=stem, split=split, frame=frame, source=oks[0]['source'], part=oks[0]['part'],
                          windows=';'.join(r['stem'] for r in oks), x=x, y=y, mask_src=mask_src,
                          mask_cov=f'{positions[(x, y)]:.3f}', n_mask=len(masks) if mask_src == 'model' else 0,
@@ -145,7 +145,7 @@ def job(arg):
     lost = [k for k in range(len(inst)) if k not in kept]
     fr = dict(frame=frame, split=split, n_ok_windows=len(oks), n_bad_windows=len(bads), mask_src=mask_src if masks else '',
               n_mask=len(masks) if mask_src == 'model' else 0, n_patches=len(rows), n_drop_bad=n_bad, n_inst=len(inst),
-              n_inst_kept=len(kept), lost=len(lost), lost_classes='+'.join(sorted({NEW_NAMES[inst[k][0]] for k in lost})),
+              n_inst_kept=len(kept), lost=len(lost), lost_classes='+'.join(sorted({a.names[inst[k][0]] for k in lost})),
               lost_px=int(sum(np.count_nonzero(inst[k][2]) for k in lost)))
     return frame, (rows, fr), None
 
@@ -176,6 +176,7 @@ def main():
     a.merged, a.raw, a.out = (os.path.abspath(os.path.expanduser(p)) for p in (a.merged, a.raw, a.out))
     if os.path.exists(a.out):
         sys.exit(f'이미 있음: {a.out}')
+    a.names = ds_names(a.merged)  # 4범주 또는 5클래스(not_defect)
 
     test = set(open(os.path.expanduser(a.test_frames)).read().split())
     val = {r['frame'] for r in csv.DictReader(open(os.path.expanduser(a.val_manifest), newline=''))}
@@ -217,7 +218,7 @@ def main():
     ffields = ['frame', 'split', 'n_ok_windows', 'n_bad_windows', 'mask_src', 'n_mask', 'n_patches', 'n_drop_bad', 'n_inst',
                'n_inst_kept', 'lost', 'lost_classes', 'lost_px']
     write_csv(os.path.join(a.out, 'frames.csv'), ffields, sorted(out_frames, key=lambda d: d['frame']))
-    y = dict(path=a.out, train='images/train', val='images/val', test='images/test', names={i: n for i, n in enumerate(NEW_NAMES)},
+    y = dict(path=a.out, train='images/train', val='images/val', test='images/test', names={i: n for i, n in enumerate(a.names)},
              source=a.merged, raw=a.raw, hold=a.hold or None,
              split=dict(test_frames=a.test_frames, val_manifest=a.val_manifest),
              patch=dict(window=a.window, stride=a.stride, window_tolerance_threshold=a.tolerance, mask_margin=a.mask_margin,

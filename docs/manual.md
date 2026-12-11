@@ -392,7 +392,7 @@ python scripts/collect_review_subset.py DS --apply OUT
 
 검수 데이터셋 전체를 N 등분한 검수 폴더 `OUT/part1..N` 을 만든다. **프레임 단위**(manifest `frame`)로 나누고, 프레임의 클래스 묶음별로 섞어 패치 수가 가장 적은 부분에
 돌아가며 배정하므로 부분마다 패치 수·클래스 구성이 비슷하다. 각 part 는 images(`--images-from` 의 하드링크, 전처리본을 주면 그 이미지로 검수) + labels(복사) +
-manifest(`part` 열) + dataset.yaml + 빈 review_state.json 으로, 툴이 그대로 연다. `OUT/parts.csv` 에 stem → part.
+manifest(`part` 열) + dataset.yaml(names 는 DS 의 것 그대로 — 4범주·5클래스) + 빈 review_state.json 으로, 툴이 그대로 연다. `OUT/parts.csv` 에 stem → part.
 
 ```bash
 python scripts/split_review_parts.py DS --out OUT --parts 3 [--images-from PP_DS] [--seed 0]
@@ -401,16 +401,17 @@ python scripts/split_review_parts.py DS --apply OUT     # part*/labels_reviewed 
 
 2026-10-28 `SL_defects/review_fullwin_20261028_parts`: 창 데이터셋(`make_review_windows.py`) 8,459 창 / 7,974 프레임 → 3 × 약 2,820 창 (구성은 `SL_defects/README.md`).
 
-### 전수 검수 부분 폴더 결과를 기준표대로 모으기 (`scripts/merge_review_parts.py`, 2026-11-06, 기준표 11-23 판 반영)
+### 전수 검수 부분 폴더 결과를 기준표대로 모으기 (`scripts/merge_review_parts.py`, 2026-11-06, 기준표 12-09 판·5클래스 반영)
 
-`split_review_parts.py` 의 part 폴더들(labels/·labels_reviewed/·review_state.json)을 결함 라벨 기준표(`SL_defects/docs/label_criteria_20261123.md`)에 맞춰 세 폴더로 모은다.
+`split_review_parts.py` 의 part 폴더들(labels/·labels_reviewed/·review_state.json)을 결함 라벨 기준표(`SL_defects/docs/label_criteria_20261209.md`, 11-23 판에서 최소 면적만 없앤 판)에 맞춰 세 폴더로 모은다.
 `split_review_parts.py --apply` 와 달리 전체 폴더를 제자리 수정하지 않고 새 폴더를 만든다.
+part 는 같은 형식의 검수 폴더면 된다 (예: `field_nd_review_20261207` 의 6개 폴더). 클래스 이름은 part 의 `dataset.yaml` names 에서 읽는다 — 4범주나 5클래스(4 = `not_defect`)여야 하고, 섞이면 5클래스로 쓴다.
 
 | 출력 | 창 | 하는 일 |
 |---|---|---|
 | `--out` | 판정 ok·reject | manifest 에 `status`·`train_exclude`(ok 가 아니면 1)·`edited`. ok 창에 수치 규칙: 패턴 밖(`--raw` 원본 프레임으로 w 계산) 삭제(면적 하한은 `--min-area`, 기본 0 = 없음), 긴변 `--ws-min`(기본 20px, 원본 px) 미만 waterstain 은 spot 으로 보고 재배정, spot·scratch 재배정(길쭉함 3·두께 18·긴변 60, 원본 px), 검수자가 다시 그리지 않은 waterstain·streak 에 `--margin`(기본 1.5 창 px) 여유. 바뀐 것은 `changes.csv` |
 | `--hold` | 보류·판정 없음 (툴에서 보류로 보임) | 부분 폴더의 labels/·labels_reviewed/·review_state 를 그대로 옮긴 검수 폴더. 학습 제외 |
-| `--recheck` | out 의 ok 창 중 눈으로 정할 것 | `code` = `chk_streak_small`(길쭉하지 않고 긴변 60px 이하인 streak: 경계선 위·흐린 덩어리인지, 무늬가 보이는 waterstain 인지, 또렷한 점인지 / 길쭉하고 가는 streak: 경계선 위인지 scratch 인지) / `chk_ws_from_streak`(검수자가 streak→waterstain: 경계선 위인지, 아니면 무늬가 보이는지) / `chk_edge`(streak 이 아닌데 밝은 경계선에 닿은 것: 기준표 §2.1 의 경계선 위인지 — 선 모양이 바뀌었거나 선을 따라 붙어 이어짐, 가로지르는 긁힘은 제외; `--raw` 를 줄 때만, `chk_ws_from_streak` 로 이미 묻는 인스턴스는 제외), 메모 = 창 px 위치·질문, 상태 보류. 한 창에 여러 종류면 `code` 는 첫 번째 것 |
+| `--recheck` | out 의 ok 창 중 눈으로 정할 것 | `code` = `chk_streak_small`(길쭉하지 않고 긴변 60px 이하인 streak: 경계선 위·흐린 덩어리인지, 무늬가 보이는 waterstain 인지, 또렷한 점인지 / 길쭉하고 가는 streak: 경계선 위인지 scratch 인지) / `chk_ws_from_streak`(검수자가 streak→waterstain: 경계선 위인지, 아니면 무늬가 보이는지) / `chk_edge`(streak 이 아닌데 밝은 경계선에 닿은 것: 기준표 §2.1 의 경계선 위인지 — 선 모양이 바뀌었거나 선을 따라 붙어 이어짐, 가로지르는 긁힘은 제외; `--raw` 를 줄 때만, `chk_ws_from_streak` 로 이미 묻는 인스턴스는 제외) / `chk_dup_class`(같은 창 합치기에서 같은 자국의 클래스가 part 마다 다른 것: 남길 창의 클래스로 두었으니 맞는 클래스로 고친다), 메모 = 창 px 위치·질문, 상태 보류. 한 창에 여러 종류면 `code` 는 첫 번째 것 |
 
 검수자가 다시 그렸는지는 원래 라벨을 툴 저장과 같은 방식(마스크 → 폴리곤, eps 0.7)으로 왕복한 것과 IoU ≥ 0.95 인지로 본다.
 streak 은 눈으로 정하는 범주(경계선 위 결함, 무늬 없는 흐린 덩어리)가 있어 수치로 바꾸지 않는다.
@@ -420,12 +421,28 @@ streak 은 눈으로 정하는 범주(경계선 위 결함, 무늬 없는 흐린
 재확인에서 고친 라벨은 `--apply-recheck` 때 수치 규칙·여유를 다시 적용하지 않고 그대로 들어간다.
 **재확인 폴더를 검수하기 전에는 `--apply-recheck` 를 돌리지 않는다** — 보류로 남은 재확인 창이 전부 `train_exclude=1` 이 된다.
 
+**not_defect** (클래스 4, 5클래스 데이터): 검수자 라벨 그대로 둔다. 수치 규칙·여유·패턴 밖 삭제·재확인 표시를 모두 건너뛴다.
+
+**같은 창 합치기** (2026-12-10): 여러 part 의 ok 창이 manifest `frame,x,y,w,h` 가 같으면(같은 그림을 두 번 검수) 규칙을 적용한 뒤 한 창에 모은다.
+
+| 항목 | 내용 |
+|---|---|
+| 남길 창 | 최종 라벨이 가장 많은 창 (같으면 `--parts` 순서상 앞) |
+| 같은 자국 | 창 px 마스크 IoU ≥ 0.1, 한쪽 무게중심이 다른 쪽 폴리곤 안, 또는 무게중심 거리 ≤ 3 창 px |
+| 같은 자국이 있으면 | 남길 창의 라벨을 쓴다. 클래스가 다르면 `changes.csv` 에 `dup_class_conflict`, 재확인 폴더에 `chk_dup_class` |
+| 같은 자국이 없으면 | 남길 창에 더한다 (`changes.csv` 의 `dup_add`) |
+| 남기지 않은 창 | `--out` 에 넣지 않고 `OUT/dup_windows.csv`(stem, part, dup_of, n_labels, n_added, n_conflict)에 적는다 |
+
+ok 창과 같은 창이 reject·보류에도 있으면 합치지 않고 끝에 알림만 낸다 — 그 보류 폴더를 `make_window_patches.py --hold` 에 주면 그 ok 창의 패치도 버려진다.
+고정식처럼 투사 줄무늬가 없는 그림은 `--raw` 없이 따로 모은다 (패턴 밖 삭제와 `chk_edge` 를 하지 않는다).
+
 ```bash
 python scripts/merge_review_parts.py PARTS_DIR --parts part2 part3 --out OUT --hold HOLD --recheck RECHECK --raw RAW_FRAMES [--ws-min 20]
 python scripts/merge_review_parts.py --apply-recheck RECHECK --out OUT   # 재확인 labels_reviewed·상태를 OUT 에 반영, train_exclude 갱신
 ```
 
 2026-11-06 `SL_defects/review_fullwin_20261028_parts` part2·part3 → `review_fullwin_20261028_{p23,hold,recheck}_20261106` (수치는 `SL_defects/README.md`).
+2026-12-10 `SL_defects/field_nd_review_20261207` 6개 폴더(5클래스) → `field_nd_review_20261207_merged_20261210/{op,f}`(+ `_hold`·`_recheck`): 로봇 O·P 는 `--raw` 포함, 고정식 F 는 `--raw` 없이. 같은 창 28쌍을 합쳤다 (수치는 그 폴더 `README.md`).
 
 ### 전수 검수 창 → 학습·평가용 타일 데이터셋 (`scripts/make_window_tiles.py`, 2026-11-08)
 
@@ -442,12 +459,14 @@ python scripts/merge_review_parts.py --apply-recheck RECHECK --out OUT   # 재�
 
 출력은 `OUT/{train,val,test}/{images,labels,manifest.csv,dataset.yaml}` + 학습용 `OUT/data.yaml`. 타일 이름은 `<창>_t<x>_<y>`, manifest 에 window·frame·part·tx·ty·classes·pattern.
 이미지는 새로 쓰는 파일이다(임시 파일 → `os.replace`). 평가는 `eval_defects.py OUT/test ... --imgsz 640 --rates` (manifest `frame` 열로 프레임 단위 미검·과검).
+클래스 이름(yaml 의 names, manifest 의 classes·code)은 MERGED 의 `dataset.yaml` 에서 읽는다 (4범주 또는 5클래스). not_defect 도 다른 클래스처럼 타일 라벨로 들어간다.
 
 ```bash
-python scripts/make_window_tiles.py MERGED --raw RAW_FRAMES --out OUT --test-frames test_frames.txt --val-manifest VALID/manifest.csv [--drop-spot 3:60]
+python scripts/make_window_tiles.py MERGED --raw RAW_FRAMES --out OUT --test-frames test_frames.txt --val-manifest VALID/manifest.csv [--drop-spot 3:60] [--min-pattern 0]
 ```
 
 2026-11-08 `review_fullwin_20261028_p23_20261106` → `SL_defects/p23_tile640_20261108`(+ `_drop3spot60_`), 학습·비교는 `SL_defects/docs/defect_model_comparison_p23_20261108.md`.
+2026-12-10 `field_nd_review_20261207_merged_20261210/{op,f}` → `SL_defects/p23_fieldnd_tile640_5cls_20261210/{field_op,field_f}` (5클래스, 고정식은 `--min-pattern 0`).
 
 ### 전수 검수 창 → 현장 구형 모델 입력(rov 896 패치) 데이터셋 (`scripts/make_window_patches.py`, 2026-11-09)
 
@@ -463,6 +482,7 @@ python scripts/make_window_tiles.py MERGED --raw RAW_FRAMES --out OUT --test-fra
 | 분할 | 프레임 단위, `make_window_tiles.py` 와 같은 규칙 (`--test-frames` → test, `--val-manifest` → val, 나머지 train) |
 
 출력: `OUT/images/{train,val,test}`, `OUT/labels/{train,val,test}`, `OUT/manifest.csv`(split·frame·windows·x·y·mask_src·mask_cov·classes), `OUT/frames.csv`(프레임별 패치 수·버린 패치·못 들어간 인스턴스), `OUT/data.yaml`.
+클래스 이름은 MERGED 의 `dataset.yaml` 에서 읽는다 (4범주 또는 5클래스).
 
 ```bash
 python scripts/make_window_patches.py MERGED --raw RAW_FRAMES --out OUT --test-frames test_frames.txt \
