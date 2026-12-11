@@ -460,6 +460,7 @@ python scripts/merge_review_parts.py --apply-recheck RECHECK --out OUT   # 재�
 출력은 `OUT/{train,val,test}/{images,labels,manifest.csv,dataset.yaml}` + 학습용 `OUT/data.yaml`. 타일 이름은 `<창>_t<x>_<y>`, manifest 에 window·frame·part·tx·ty·classes·pattern.
 이미지는 새로 쓰는 파일이다(임시 파일 → `os.replace`). 평가는 `eval_defects.py OUT/test ... --imgsz 640 --rates` (manifest `frame` 열로 프레임 단위 미검·과검).
 클래스 이름(yaml 의 names, manifest 의 classes·code)은 MERGED 의 `dataset.yaml` 에서 읽는다 (4범주 또는 5클래스). not_defect 도 다른 클래스처럼 타일 라벨로 들어간다.
+투사 줄무늬가 없는 그림(고정식)은 `--min-pattern 0` 으로 라벨 없는 타일도 버리지 않는다. 프레임 목록은 `split_field_objects.py`(아래)의 `test_frames.txt`·`val_frames.csv` 를 그대로 줄 수 있다.
 
 ```bash
 python scripts/make_window_tiles.py MERGED --raw RAW_FRAMES --out OUT --test-frames test_frames.txt --val-manifest VALID/manifest.csv [--drop-spot 3:60] [--min-pattern 0]
@@ -467,6 +468,40 @@ python scripts/make_window_tiles.py MERGED --raw RAW_FRAMES --out OUT --test-fra
 
 2026-11-08 `review_fullwin_20261028_p23_20261106` → `SL_defects/p23_tile640_20261108`(+ `_drop3spot60_`), 학습·비교는 `SL_defects/docs/defect_model_comparison_p23_20261108.md`.
 2026-12-10 `field_nd_review_20261207_merged_20261210/{op,f}` → `SL_defects/p23_fieldnd_tile640_5cls_20261210/{field_op,field_f}` (5클래스, 고정식은 `--min-pattern 0`).
+
+### 현장 검수 통합본을 제품 단위로 train/val/test 분할 (`scripts/split_field_objects.py`, 2026-12-10)
+
+`merge_review_parts.py` 통합본(manifest 에 `object_id`·`captured_at_local`·`set`)을 제품 단위로 나누고, `make_window_tiles.py` 에 줄 프레임 목록을 만든다.
+같은 입력·같은 `--salt` 면 결과가 같다. 그림·라벨은 건드리지 않는다.
+
+| 단계 | 내용 |
+|---|---|
+| 단위 | 같은 자리 묶음: `--spots`(labels.csv 의 object_id, spot_id)에서 spot_id 를 공유하는 제품을 이은 것. 한 묶음은 통째로 한 분할로 간다 |
+| 잠금 a (test) | `--lock-test-time START END` 안에 찍힌 창이 있는 제품이 낀 묶음 |
+| 잠금 b (train) | `--lock-train-set` 세트(manifest `set`, 없으면 stem 접두) 창이 있는 제품이 낀 묶음 |
+| 잠금 c (train) | `--lock-train-objects` 목록(한 줄에 object_id 하나)의 제품이 낀 묶음 |
+| 잠금 충돌 | a 와 b·c 가 한 묶음에서 부딪치면 a(test)가 이긴다. `split_objects.csv` 의 `lock_conflict` 에 남는다 |
+| 남은 묶음 | 묶음이 가진 클래스 중 전체 인스턴스가 가장 적은 클래스로 층을 나눈다 (라벨 없으면 none, ok 창이 없으면 no_ok). 층 안에서 `md5("<salt>:" + 묶음 키)` 순으로 10개 주기 `val, test, train, train, train, val, train, train, train, train` |
+
+클래스 수는 ok 창(status ok, train_exclude 0)의 최종 라벨로 센다. 보류 폴더처럼 status 열이 없는 창은 잠금과 제품 목록에만 쓴다 (`--merged` 에 보류 폴더도 같이 준다).
+
+| 출력 (`--out`) | 내용 |
+|---|---|
+| `split_objects.csv` | 제품 1줄: object_id, object_name, group, group_size, sets, n_win(ok 창), 클래스별 인스턴스, lock, lock_conflict, stratum, split. 배정의 기준표 |
+| `test_frames.txt` | test 제품의 프레임 → `make_window_tiles.py --test-frames` |
+| `val_frames.csv` | val 제품의 프레임(`frame` 열) → `make_window_tiles.py --val-manifest` |
+| `objects_<SET>.csv` | `--lock-train-set` 세트 창이 있는 제품 |
+| `objects_<NAME>.csv` | `--lock-test-time` 구간 창이 있는 제품 (NAME = `--lock-test-name`) |
+
+표준 출력에 분할별 제품·창·클래스 표와 잠금 충돌을 낸다. 같은 spot_id·object_id·프레임이 두 분할에 걸치면 종료 코드 1 로 끝난다. `split_objects.csv` 가 이미 있으면 멈춘다.
+
+```bash
+python scripts/split_field_objects.py --merged MERGED/op MERGED/op_hold MERGED/f MERGED/f_hold \
+    --spots field_nd_review_20261207/labels.csv --lock-test-time '2026-12-02 19:00:00' '2026-12-03 10:47:00' --lock-test-name b1202 \
+    --lock-train-set F --lock-train-objects lock_train_field_collect_objects.txt [--salt s0] --out OUT/splits
+```
+
+2026-12-10 `SL_defects/p23_fieldnd_tile640_5cls_20261210/splits`: 제품 438 → 묶음 366, 현장 ok 창 train 955 · val 219 · test 197 (규칙·수치는 그 폴더 `README.md`).
 
 ### 전수 검수 창 → 현장 구형 모델 입력(rov 896 패치) 데이터셋 (`scripts/make_window_patches.py`, 2026-11-09)
 
@@ -530,7 +565,7 @@ lim.sh -m 8 -n nd_windows -- python scripts/make_field_review_windows.py --index
 ```
 
 `--overwrite` 는 산출물(폴더 6개·windows.csv·labels.csv)만 지우고, 검수 결과(`labels_reviewed`·`labels_auto`·비어 있지 않은 `review_state.json`)가 있으면 멈춘다.
-결과 예와 검수법은 `SL_defects/field_nd_review_20261207/README.md`. 검수 뒤 창 → 학습 도구(`merge_review_parts.py`, `make_window_tiles.py` 등)는 아직 4범주 고정이다.
+결과 예와 검수법은 `SL_defects/field_nd_review_20261207/README.md`. 검수 뒤에는 위 `merge_review_parts.py` → `split_field_objects.py` → `make_window_tiles.py` 로 학습 데이터를 만든다 (모두 5클래스 지원, 순서는 `SL_defects/docs/defect_train_eval_pipeline.md` 의 5클래스 절).
 
 ### 옛 896 패치의 프레임 내 위치 찾기 (`scripts/locate_old_patches.py`, 2026-10-28)
 
