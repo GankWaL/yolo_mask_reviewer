@@ -25,13 +25,33 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from preprocess_torch import FringeNormalize  # noqa: E402
+from preprocess_torch import FringeNormalize, FringeNormalize2, ZNormalize  # noqa: E402
 
 
 class FringeNormalizeLayer(FringeNormalize):
     """ultralytics yaml 용: 인자를 위치 인자로 넘기므로 첫 인자를 out 으로 받는다. `[-1, 1, FringeNormalizeLayer, ['bgr']]`"""
     def __init__(self, out='bgr', scale=255.0):
         super().__init__(out=out, scale=scale)
+
+
+class FringeNormalize2Layer(FringeNormalize2):
+    """회전을 고친 층 (fn2). `[-1, 1, FringeNormalize2Layer, ['bgr', 1.0]]`"""
+    def __init__(self, out='bgr', scale=255.0):
+        super().__init__(out=out, scale=scale)
+
+
+class ZNormalizeLayer(ZNormalize):
+    """z 정규화만 하는 층 (zn). `[-1, 1, ZNormalizeLayer, ['z3', 1.0]]`"""
+    def __init__(self, out='z3', scale=255.0):
+        super().__init__(out=out, scale=scale)
+
+
+# train_defects.py --pre-layer 이름 → (yaml 층 이름, 파일 이름 꼬리표, 기본 출력)
+PRE_LAYERS = {
+    'fn': ('FringeNormalizeLayer', 'fn', 'bgr'),
+    'fn2': ('FringeNormalize2Layer', 'fn2', 'bgr'),
+    'zn': ('ZNormalizeLayer', 'zn', 'z3'),
+}
 
 
 # ----------------------------------------------------------------------------------------------
@@ -143,13 +163,15 @@ class DefectUNet(nn.Module):
 # YOLO: 전처리 층을 0번에 넣은 yaml + 가중치 이식
 # ----------------------------------------------------------------------------------------------
 def register_ultralytics():
-    """ultralytics parse_model 이 yaml 의 FringeNormalizeLayer 를 찾을 수 있게 등록 (학습·로드 전에 한 번 호출)."""
+    """ultralytics parse_model 이 yaml 의 전처리 층(PRE_LAYERS)을 찾을 수 있게 등록 (학습·로드 전에 한 번 호출)."""
     import ultralytics.nn.tasks as tasks
     tasks.FringeNormalizeLayer = FringeNormalizeLayer
+    tasks.FringeNormalize2Layer = FringeNormalize2Layer
+    tasks.ZNormalizeLayer = ZNormalizeLayer
 
 
-def make_yolo_with_preprocess(out_yaml, size='s', nc=4, pre_out='bgr', pretrained=None, scale=1.0, save_pt=None):
-    """ultralytics yolo26{size}-seg.yaml 에 FringeNormalize 를 0번 층으로 넣은 yaml 을 쓰고, YOLO 객체를 돌려준다.
+def make_yolo_with_preprocess(out_yaml, size='s', nc=4, pre_out='bgr', pretrained=None, scale=1.0, save_pt=None, layer='FringeNormalizeLayer'):
+    """ultralytics yolo26{size}-seg.yaml 에 전처리 층 layer(기본 FringeNormalize) 를 0번 층으로 넣은 yaml 을 쓰고, YOLO 객체를 돌려준다.
     pretrained(.pt) 를 주면 층 인덱스를 +1 밀어 이식한다 (Segment 헤드의 nc 가 다르면 그 층은 빼고).
     scale: ultralytics 는 이미지를 0~1 로 넣으므로 기본 1.0 (ONNX 입력도 0~1 — rov preprocess 와 같음).
     save_pt: 이식한 가중치를 ultralytics 형식 .pt 로 저장 — **학습은 이 .pt 로 시작해야 이식 가중치가 유지된다**
@@ -165,7 +187,7 @@ def make_yolo_with_preprocess(out_yaml, size='s', nc=4, pre_out='bgr', pretraine
         return [shift(v) for v in f]
     for sec in ('backbone', 'head'):
         d[sec] = [[shift(l[0])] + list(l[1:]) for l in d[sec]]
-    d['backbone'] = [[-1, 1, 'FringeNormalizeLayer', [pre_out, float(scale)]]] + d['backbone']
+    d['backbone'] = [[-1, 1, layer, [pre_out, float(scale)]]] + d['backbone']
     d['nc'] = nc
     # ultralytics 는 파일 이름의 글자(yolo26s…)로 scale 을 정하므로, 이름과 무관하게 size 의 depth/width/max_channels 를 yaml 에 박아 둔다
     if 'scales' in d:

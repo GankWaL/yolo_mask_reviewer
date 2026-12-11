@@ -17,6 +17,8 @@ numpy 버전과 다른 점 (ONNX/TensorRT 에서 되는 연산만 쓰기 위해)
     회전·선형 SE 를 1/⌈max(H,W)/448⌉ 해상도에서 하고 업샘플. 줄무늬 각도는 1/4 해상도 구조 텐서로 (TensorRT 10.1 이 896² 원해상도 각도 → GridSample
     조합에서 빌드 중 FPE 로 죽음, 2026-10-21 확인; 1/4 해상도 각도면 정상)
 학습 파라미터는 없다(고정 레이어). ONNX opset 17 이상 (GridSample), TensorRT 8.5 이상.
+변형: FringeNormalize2 = 회전 부호·화소 좌표 회전·대각선 캔버스를 고친 판, ZNormalize = z 정규화만 ((z+3)/6 3채널).
+FringeNormalize 자체의 계산은 바꾸지 않는다 — 기존 가중치(.pt)가 이 클래스를 피클로 참조한다.
 TensorRT FP16 엔진에서도 넘치지 않게 창 전체 통계는 _gmean(풀링 후 평균, 줄인 값)으로, 제곱은 줄인 값으로 계산한다 (2026-11-26).
 FP32 값은 예전 식(합÷개수)과 같다 — 입력 H·W 가 32 의 배수일 때 정확히, 아니면 가장자리 블록 가중만큼 근사.
 
@@ -125,12 +127,14 @@ class FringeNormalize(nn.Module):
         return F.grid_sample(x, grid, mode='bilinear', padding_mode='reflection', align_corners=False)
 
     # --- 본체 ---------------------------------------------------------------------------------
-    def forward(self, x):
+    def _to_gray255(self, x):
         if x.shape[1] == 3:
             x = x.mean(dim=1, keepdim=True)
-        x = x.float() * (255.0 / self.scale)                        # 0~255 로 맞춤
+        return x.float() * (255.0 / self.scale)                     # 0~255 로 맞춤
+
+    def _znorm(self, x):
+        """국소 밝기·대비 정규화. x = (B,1,H,W) 0~255 → z(−3~3), 분모 s, 패턴 가중 w."""
         ss = self.stat_scale
-        H, W = x.shape[-2], x.shape[-1]                                  # 동적 H×W 내보내기를 위해 int() 로 고정하지 않는다
         up = lambda t: F.interpolate(t, size=x.shape[-2:], mode='bilinear', align_corners=False)  # noqa: E731
         xs_ = F.avg_pool2d(x, ss, ss)                                 # 1/4 해상도 통계
         m_s = self._blur(xs_, self.k_sigma)
@@ -151,18 +155,18 @@ class FringeNormalize(nn.Module):
         # 패턴 가중 w: 변조 비율 r0→0, r1→1, 어두운 곳 0; 큰 닫힘으로 둘러싸인 구멍을 패턴으로; σ_w 블러
         w_full = ((sd / sn_loc - self.r0) / (self.r1 - self.r0)).clamp(0, 1) * ((m - self.valid_mean) / self.valid_mean).clamp(0, 1)
         w = F.avg_pool2d(w_full, ss, ss)                                # 1/4 해상도에서 구멍 채우기·블러
-        hc = max(3, (self.hole_close // ss) | 1)
-        # 패턴에 둘러싸인 구멍 = (w>0.5 를 닫은 것)의 배경 중 테두리에서 닿지 않는 곳 (저해상 max-pool 전파)
-        vmc = self._close((w > 0.5).float(), hc, hc)
-        hs = max(1, self.hole_scale // ss)
-        bg = 1.0 - F.max_pool2d(vmc, hs, hs)
-        edge = torch.zeros_like(bg)
-        edge[:, :, 0, :] = 1; edge[:, :, -1, :] = 1; edge[:, :, :, 0] = 1; edge[:, :, :, -1] = 1
-        reach = edge * bg
-        for _ in range(getattr(self, 'hole_iters', 64)):
-            reach = F.max_pool2d(reach, 3, 1, 1) * bg
-        hole = F.interpolate((bg - reach).clamp(0, 1), size=vmc.shape[-2:], mode='nearest') * (1.0 - vmc)
         if getattr(self, 'hole', True):
+            hc = max(3, (self.hole_close // ss) | 1)
+            # 패턴에 둘러싸인 구멍 = (w>0.5 를 닫은 것)의 배경 중 테두리에서 닿지 않는 곳 (저해상 max-pool 전파)
+            vmc = self._close((w > 0.5).float(), hc, hc)
+            hs = max(1, self.hole_scale // ss)
+            bg = 1.0 - F.max_pool2d(vmc, hs, hs)
+            edge = torch.zeros_like(bg)
+            edge[:, :, 0, :] = 1; edge[:, :, -1, :] = 1; edge[:, :, :, 0] = 1; edge[:, :, :, -1] = 1
+            reach = edge * bg
+            for _ in range(getattr(self, 'hole_iters', 64)):
+                reach = F.max_pool2d(reach, 3, 1, 1) * bg
+            hole = F.interpolate((bg - reach).clamp(0, 1), size=vmc.shape[-2:], mode='nearest') * (1.0 - vmc)
             w = torch.maximum(w, hole)
         w = up(self._blur(w, self.k_w))
         floor = self.outside_floor + (self.inside_floor - self.outside_floor) * w
@@ -171,23 +175,40 @@ class FringeNormalize(nn.Module):
         hi, lo = torch.maximum(sd, b), torch.minimum(sd, b)
         s = hi * torch.sqrt(1.0 + (lo / hi) ** 2)
         z = ((x - m) / s).clamp(-3, 3)
-        # 줄무늬 방향 선형 opening/closing (회전 → 가로 max-pool → 되돌림) 과 정사각 opening/closing
+        return z, s, w
+
+    def _rot_res(self, x):
+        """회전·선형 SE 해상도 배율 rs (1/rs 해상도에서 한다)."""
+        # getattr: 옛 체크포인트(.pt 에 피클된 층)에 없는 속성은 기본값으로 (하위 호환)
+        rot_scale = getattr(self, 'rot_scale', None); rot_max = getattr(self, 'rot_max', 448)
+        H, W = x.shape[-2], x.shape[-1]
+        return int(rot_scale) if rot_scale else int(max(1, -(-max(int(H), int(W)) // rot_max)))
+
+    def _line_open_close(self, x, d):
+        """줄무늬 방향 선형 opening/closing (회전 → 가로 max-pool → 되돌림). 이 기본판은 회전 부호가 반대이고 정규화 좌표 회전이다
+        (옛 가중치의 동작 그대로 둔다. 고친 것은 FringeNormalize2)."""
+        up = lambda t: F.interpolate(t, size=x.shape[-2:], mode='bilinear', align_corners=False)  # noqa: E731
+        ang = self._stripe_angle(x)
+        rs = self._rot_res(x)
+        if rs > 1:
+            ds_ = F.avg_pool2d(d, rs, rs)
+            ln = int(max(3, (self.line // rs) | 1))
+            dr = self._rotate(ds_, -ang)
+            op_l = up(self._rotate(self._open(dr, 1, ln), ang))
+            cl_l = up(self._rotate(self._close(dr, 1, ln), ang))
+        else:
+            dr = self._rotate(d, -ang)
+            op_l = self._rotate(self._open(dr, 1, self.line), ang)
+            cl_l = self._rotate(self._close(dr, 1, self.line), ang)
+        return op_l, cl_l
+
+    def forward(self, x):
+        x = self._to_gray255(x)
+        z, s, w = self._znorm(x)
+        # 줄무늬 방향 선형 opening/closing 과 정사각 opening/closing
         d = self._blur(x, self.k_den)
         if getattr(self, 'rotate', True):
-            ang = self._stripe_angle(x)
-            # getattr: 옛 체크포인트(.pt 에 피클된 층)에 없는 속성은 기본값으로 (하위 호환)
-            rot_scale = getattr(self, 'rot_scale', None); rot_max = getattr(self, 'rot_max', 448)
-            rs = int(rot_scale) if rot_scale else int(max(1, -(-max(int(H), int(W)) // rot_max)))  # 회전·선형 SE 는 1/rs 해상도에서
-            if rs > 1:
-                ds_ = F.avg_pool2d(d, rs, rs)
-                ln = int(max(3, (self.line // rs) | 1))
-                dr = self._rotate(ds_, -ang)
-                op_l = up(self._rotate(self._open(dr, 1, ln), ang))
-                cl_l = up(self._rotate(self._close(dr, 1, ln), ang))
-            else:
-                dr = self._rotate(d, -ang)
-                op_l = self._rotate(self._open(dr, 1, self.line), ang)
-                cl_l = self._rotate(self._close(dr, 1, self.line), ang)
+            op_l, cl_l = self._line_open_close(x, d)
         else:
             op_l, cl_l = self._open(d, 1, self.line), self._close(d, 1, self.line)
         op = torch.maximum(op_l, self._open(d, self.disk, self.disk))
@@ -201,6 +222,60 @@ class FringeNormalize(nn.Module):
         if self.out == 'rgb':
             chans = chans[::-1]
         return torch.cat(chans, dim=1)
+
+
+class FringeNormalize2(FringeNormalize):
+    """FringeNormalize 의 줄무늬 방향 회전을 고친 판 (나머지 계산·출력은 같다).
+    - 부호: 줄무늬 각 θ 만큼 돌려 줄무늬를 가로로 놓고(기본판은 −θ 라 2θ 로 감), 선형 SE 뒤 −θ 로 되돌린다.
+    - 화소 좌표 회전: 가로·세로가 다른 입력에서도 참 회전 (기본판은 정규화 좌표 −1~1 회전이라 비정사각에서 찌그러짐).
+    - 대각선 길이 캔버스: 회전한 영상 전체가 들어가는 (대각선 이상) 캔버스에 펴서 선형 SE 를 하고 원래 크기로 되돌린다
+      (모서리가 잘리지 않고, 되돌릴 때 캔버스 밖을 읽지 않는다). 캔버스 가로·세로는 입력과 짝·홀을 맞춰 반 화소 어긋남이 없게 한다.
+    연산은 GridSample·max-pool 뿐 (기본판과 같다). 계산량은 선형 SE 부분이 캔버스 넓이만큼 (정사각 입력에서 약 2배) 는다."""
+
+    @staticmethod
+    def _rotate_px(x, ang, out_hw):
+        """출력 (oh,ow) 의 화소 p(중심 원점, 화소 단위)에 입력의 R(ang)·p 를 양선형으로 담는다. 입력 밖은 반사 채움."""
+        B, _, H, W = x.shape
+        oh, ow = out_hw
+        ys = torch.arange(oh, device=x.device, dtype=x.dtype) - (oh - 1) / 2.0
+        xs = torch.arange(ow, device=x.device, dtype=x.dtype) - (ow - 1) / 2.0
+        gy, gx = torch.meshgrid(ys, xs, indexing='ij')
+        c = torch.cos(ang).view(B, 1, 1).to(x.dtype)
+        s = torch.sin(ang).view(B, 1, 1).to(x.dtype)
+        u = (c * gx - s * gy) * (2.0 / W)                                     # 입력 화소 좌표 → 정규화 (align_corners=False)
+        v = (s * gx + c * gy) * (2.0 / H)
+        grid = torch.stack([u, v], dim=-1)                                    # (B,oh,ow,2)
+        return F.grid_sample(x, grid, mode='bilinear', padding_mode='reflection', align_corners=False)
+
+    def _line_open_close(self, x, d):
+        up = lambda t: F.interpolate(t, size=x.shape[-2:], mode='bilinear', align_corners=False)  # noqa: E731
+        ang = self._stripe_angle(x)
+        rs = self._rot_res(x)
+        src = F.avg_pool2d(d, rs, rs) if rs > 1 else d
+        ln = int(max(3, (self.line // rs) | 1)) if rs > 1 else self.line
+        h, w = int(src.shape[-2]), int(src.shape[-1])
+        L = int(math.ceil(math.hypot(h, w)))
+        ch, cw = L + ((L - h) & 1), L + ((L - w) & 1)
+        can = self._rotate_px(src, ang, (ch, cw))                             # 줄무늬가 가로가 된 캔버스
+        op_l = self._rotate_px(self._open(can, 1, ln), -ang, (h, w))
+        cl_l = self._rotate_px(self._close(can, 1, ln), -ang, (h, w))
+        if rs > 1:
+            op_l, cl_l = up(op_l), up(cl_l)
+        return op_l, cl_l
+
+
+class ZNormalize(FringeNormalize):
+    """FringeNormalize 에서 국소 밝기·대비 정규화(z)만 남긴 층: 회전·top-hat/black-hat·구멍 채우기 없음 (w 는 블러만).
+    출력은 (z+3)/6 을 3채널로 복제 (out='z3' 만)."""
+    def __init__(self, out='z3', scale=255.0, **kw):
+        assert out == 'z3', out
+        super().__init__(out='bgr', scale=scale, rotate=False, hole=False, **kw)
+        self.zout = out
+
+    def forward(self, x):
+        x = self._to_gray255(x)
+        z, _, _ = self._znorm(x)
+        return ((z + 3) / 6).expand(-1, 3, -1, -1).contiguous()
 
 
 class WithPreprocess(nn.Module):

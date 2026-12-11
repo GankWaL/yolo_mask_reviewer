@@ -10,6 +10,9 @@
 2026-10-23: 손실 변형 — `--dice W` 인스턴스 마스크 BCE 에 Dice 를 섞음(scripts/defect_losses.py), `--cls-pw P` cls BCE 클래스 가중(ultralytics cls_pw,
 역빈도^P 평균 1 정규화; 0.5 → spot 0.49 · waterstain 0.60 · scratch 1.37 · streak 1.54), `--mask-ratio 2` GT 마스크 1/2 해상도(기본 4).
 2026-11-12: `--cls-loss {bce,focal,ce}` cls(신뢰도) 손실 교체 (scripts/defect_losses.py) — focal = BCE×|t−σ|^γ(`--focal-gamma`), ce = 배경 클래스를 덧붙인 softmax CE.
+전처리 층: `--pre` 없이 = raw(층 없음). `--pre --pre-layer fn|fn2|zn` — fn = FringeNormalize(v5, 기본), fn2 = 회전을 고친 판(FringeNormalize2),
+zn = z 정규화만(ZNormalize). 층 yaml·이식 가중치는 RUNS/<name>/yolo26<size>-seg-<층>.yaml, -<층>-init.pt.
+`--seed N`(기본 0) 은 ultralytics train 의 seed (deterministic 은 ultralytics 기본 True).
 """
 import argparse
 import datetime as dt
@@ -32,7 +35,9 @@ def main():
     ap.add_argument('--patience', type=int, default=20)
     ap.add_argument('--no-amp', action='store_true', help='AMP(fp16) 끔 — 896 입력·작은 batch 에서 seg loss 가 NaN 으로 발산할 때')
     ap.add_argument('--pre', action='store_true', help='FringeNormalize(v5) 전처리 층을 0번 층으로 넣은 모델로 학습 (scripts/defect_models.py; 학습 입력은 원본 패치)')
-    ap.add_argument('--pre-out', default='bgr', help="--pre 일 때 전처리 출력: bgr(top-hat/z/black-hat 3채널) 또는 gray")
+    ap.add_argument('--pre-layer', choices=('fn', 'fn2', 'zn'), default=None,
+                    help='--pre 일 때 층 종류: fn(FringeNormalize v5, 기본) / fn2(회전을 고친 판) / zn(z 정규화만)')
+    ap.add_argument('--pre-out', default=None, help="--pre 일 때 전처리 출력: fn·fn2 는 bgr(기본, top-hat/z/black-hat 3채널)·gray·rgb, zn 은 z3 만")
     ap.add_argument('--pre-size', default='s', help='--pre 일 때 yolo26 크기 (s/m/x)')
     ap.add_argument('--dice', type=float, default=0.0, help='인스턴스 마스크 손실에 섞는 Dice 가중 (0 = ultralytics 원본 BCE 만)')
     ap.add_argument('--cls-loss', default='bce', choices=('bce', 'focal', 'ce'),
@@ -41,21 +46,26 @@ def main():
     ap.add_argument('--cls-pw', type=float, default=0.0, help='cls BCE 클래스 가중 지수 (ultralytics cls_pw; 0 = 없음, 0.5 = 역빈도 제곱근)')
     ap.add_argument('--mask-ratio', type=int, default=4, help='GT 마스크 축소 비율 (ultralytics mask_ratio; 2 면 896 입력에서 448² 마스크)')
     ap.add_argument('--fraction', type=float, default=1.0, help='학습 데이터 비율 (연기 테스트용)')
+    ap.add_argument('--seed', type=int, default=0, help='ultralytics train seed')
     ap.add_argument('--resume', action='store_true')
     a = ap.parse_args()
+    if not a.pre and (a.pre_layer or a.pre_out):
+        ap.error('--pre-layer·--pre-out 은 --pre 와 함께 쓴다')
 
     from ultralytics import YOLO
     if a.pre:
         import sys
         sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
         import yaml as _yaml
-        from defect_models import make_yolo_with_preprocess, register_ultralytics
+        from defect_models import PRE_LAYERS, make_yolo_with_preprocess, register_ultralytics
         register_ultralytics()
+        layer, tag, out_default = PRE_LAYERS[a.pre_layer or 'fn']
         nc = len(_yaml.safe_load(open(a.data))['names'])
         os.makedirs(os.path.join(a.runs, a.name), exist_ok=True)
-        pre_yaml = os.path.join(a.runs, a.name, f'yolo26{a.pre_size}-seg-fn.yaml')
-        pre_pt = os.path.join(a.runs, a.name, f'yolo26{a.pre_size}-seg-fn-init.pt')
-        make_yolo_with_preprocess(pre_yaml, size=a.pre_size, nc=nc, pre_out=a.pre_out, pretrained=a.base, save_pt=pre_pt)
+        pre_yaml = os.path.join(a.runs, a.name, f'yolo26{a.pre_size}-seg-{tag}.yaml')
+        pre_pt = os.path.join(a.runs, a.name, f'yolo26{a.pre_size}-seg-{tag}-init.pt')
+        make_yolo_with_preprocess(pre_yaml, size=a.pre_size, nc=nc, pre_out=a.pre_out or out_default, pretrained=a.base, save_pt=pre_pt,
+                                  layer=layer)
         a.base = pre_pt
     if a.dice > 0 or a.cls_loss != 'bce':
         import sys
@@ -74,7 +84,7 @@ def main():
         fliplr=0.5, flipud=0.5,       # 결함은 방향이 없다
         hsv_h=0.03, hsv_s=0.8, hsv_v=0.6, degrees=10.0, translate=0.15, scale=0.7, copy_paste=0.1, bgr=0.05,
         amp=not a.no_amp,
-        cls_pw=a.cls_pw, mask_ratio=a.mask_ratio, fraction=a.fraction,
+        cls_pw=a.cls_pw, mask_ratio=a.mask_ratio, fraction=a.fraction, seed=a.seed,
         plots=True, verbose=True,
     )
 
