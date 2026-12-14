@@ -1,6 +1,6 @@
 # 결함 모델 학습·평가·비교 스크립트 매뉴얼
 
-4범주(spot / waterstain / scratch / streak) 결함 모델을 학습하고, test 셋으로 평가하고, 여러 모델의 미검율·과검율을 비교하는 스크립트 3개의 사용법이다.
+4범주(spot / waterstain / scratch / streak) 결함 모델을 학습하고, test 셋으로 평가하고, 여러 모델의 미검율·과검율을 비교하는 스크립트 5개의 사용법이다.
 모두 `scripts/` 에 있고 저장소 루트(`~/yolo_mask_reviewer`)에서 실행한다.
 
 | 스크립트 | 한 줄 설명 | 결과 |
@@ -8,6 +8,8 @@
 | [`defect_train.sh`](#defect_trainsh--학습) | 정해진 설정으로 학습하고, 끝나면 평가까지 | `RUNS/<NAME>/weights/best.pt`, 평가 CSV |
 | [`defect_eval.sh`](#defect_evalsh--평가) | 모델 하나를 test 셋들로 평가해 CSV 를 정해진 이름으로 저장 | `RUNS/*_<test>_<TAG>.csv` |
 | [`compare_defect_models.py`](#compare_defect_modelspy--비교표그림) | 여러 모델의 CSV 를 읽어 비교 md(표 + 그림) 생성 | `docs/defect_model_comparison_*.md` |
+| [`defect_exp_summary.py`](#defect_exp_summarypy--구성--seed-요약) | 구성 × seed 평가를 seed 평균·운영점·부트스트랩 구간으로 한 md 에 묶음 | 요약 md |
+| [`defect_exp_queue.py`](#defect_exp_queuepy--실험-큐) | 작업 목록(TSV)을 GPU 마다 순서대로 학습 → last·best 평가(덤프)까지 | `RUNS/<NAME>/`, 평가 CSV·덤프, 상태 파일 |
 
 데이터 준비부터 결론 정리까지 전체 실행 순서는 `~/jhw/data/SL_defects/docs/defect_train_eval_pipeline.md` 에 있다.
 
@@ -33,8 +35,9 @@ nohup 으로 띄웠는데 로그 파일이 생기지 않으면 옵션·test 이�
   `compare_defect_models.py` 는 환경을 켠 뒤 `python` 으로 부른다.
 - 셸 스크립트 둘은 `CUDA_DEVICE_ORDER=PCI_BUS_ID` 를 직접 설정하므로 `--device` 번호는 nvidia-smi 번호와 같다 (0 = RTX PRO 5000, 1 = 4070 Ti SUPER). GPU 는 하나만 준다.
 - 결과 폴더는 `RUNS` 환경변수(기본 `~/jhw/data/SL_defects/runs`). 시험할 때는 `RUNS=/tmp/시험폴더 scripts/…` 로 실제 runs 를 건드리지 않는다.
-  `RUNS` 는 셸 스크립트 둘만 읽는다 — 비교 스크립트는 `--runs /tmp/시험폴더` 로 준다. 명령줄의 가중치 경로에는 `RUNS/…` 가 아니라 실제 경로를 적는다.
-- **TAG** = 평가 결과 묶음의 이름. 평가 CSV 파일 이름과 CSV 안 `model` 열에 들어가고, 비교할 때 이 이름으로 모델을 가리킨다. `defect_train.sh` 는 학습 이름(NAME)을 그대로 TAG 로 쓴다.
+  `RUNS` 는 셸 스크립트 둘만 읽는다 — 비교·요약·큐 스크립트는 `--runs /tmp/시험폴더` 로 준다 (큐는 이 값을 `defect_eval.sh` 에 `RUNS` 로 넘긴다). 명령줄의 가중치 경로에는 `RUNS/…` 가 아니라 실제 경로를 적는다.
+- **TAG** = 평가 결과 묶음의 이름. 평가 CSV 파일 이름과 CSV 안 `model` 열에 들어가고, 비교할 때 이 이름으로 모델을 가리킨다.
+  `defect_train.sh` 는 best.pt 평가를 NAME, last.pt 평가를 `NAME_last` 로 쓴다. **`defect_exp_queue.py` 는 반대**(last.pt = NAME, best.pt = `NAME_best`)이니 요약에 넘길 때 섞지 않는다.
 - 같은 TAG 로 다시 평가하면 그 TAG 의 CSV 를 덮어쓴다. 지금 있는 기준 결과(`p23_20261108`, `slf_20261110` 등)의 TAG 는 다시 쓰지 않는다.
 
 ---
@@ -42,7 +45,8 @@ nohup 으로 띄웠는데 로그 파일이 생기지 않으면 옵션·test 이�
 ## `defect_train.sh` — 학습
 
 ```bash
-scripts/defect_train.sh DATA_YAML NAME [--device 0] [--imgsz 640] [--no-eval] [--tests "newtest oldtest"] [--resume] [-- train_defects.py 인자…]
+scripts/defect_train.sh DATA_YAML NAME [--device 0] [--imgsz 640] [--no-eval] [--tests "newtest oldtest"] [--resume]
+                        [--no-pre] [--eval-weights best|last] [-- train_defects.py 인자…]
 ```
 
 `scripts/train_defects.py` 를 현재 1순위 모델 A(`runs/cat4_y26s_640_fn_dice_p23_20261108`)와 같은 설정으로 돌리고, 끝나면 `defect_eval.sh` 로 평가한다.
@@ -50,19 +54,21 @@ scripts/defect_train.sh DATA_YAML NAME [--device 0] [--imgsz 640] [--no-eval] [-
 | 인자·옵션 | 기본 | 뜻 |
 |---|---|---|
 | `DATA_YAML` | (필수) | ultralytics 데이터 yaml (예: `p23_tile640_20261108/data.yaml`) |
-| `NAME` | (필수) | run 이름. 결과 `RUNS/NAME/`, 로그 `RUNS/NAME.log`(이어 씀), 평가 TAG. **`RUNS/NAME/weights` 가 이미 있으면 시작하지 않는다** (`--resume` 일 때만 허용, 거부 메시지는 로그에도 남김) |
+| `NAME` | (필수) | run 이름. 결과 `RUNS/NAME/`, 로그 `RUNS/NAME.log`(이어 씀), 평가 TAG. **`RUNS/NAME` 폴더가 이미 있으면 시작하지 않는다** (`--resume` 일 때만 허용, 거부 메시지는 로그에도 남김) |
 | `--device` | `0` | 학습·평가 GPU 번호 하나 |
 | `--imgsz` | `640` | 학습·평가 입력 크기 |
 | `--no-eval` | 꺼짐 | 학습만 하고 평가는 하지 않음 |
 | `--tests` | `"newtest oldtest"` | 학습 뒤 평가할 test 셋 (`defect_eval.sh --tests` 와 같음: 별칭 `newtest`·`oldtest`·`val`·`fieldtest` 또는 `이름=경로`). 이름은 학습 전에 확인한다 |
 | `--resume` | 꺼짐 | 멈춘 학습을 `RUNS/NAME/weights/last.pt` 에서 이어 감. `--` 뒤 인자 끝에 붙여도 이 옵션으로 받는다 |
+| `--no-pre` | 꺼짐 | 전처리 층 없이(raw) 학습. `-- --pre-layer …` 와 같이 쓰면 학습이 인자 오류로 멈춘다 |
+| `--eval-weights` | `best` | 학습 뒤 평가할 가중치. `best`(val 최고 epoch, 평가 TAG = NAME) 또는 `last`(마지막 epoch, 평가 TAG = `NAME_last`) |
 | `-- …` | 없음 | 뒤의 인자를 `train_defects.py` 에 그대로 붙인다. 아래 기본 설정보다 뒤에 오므로 같은 옵션이면 이쪽 값이 쓰인다 |
 
 기본 학습 설정 (`train_defects.py` 에 넘기는 값):
 
 | 항목 | 값 |
 |---|---|
-| 모델 | `--pre --base yolo26s-seg.pt` — yolo26s-seg 앞에 FringeNormalize(v5) 전처리 층. 학습 입력은 원본 이미지. 전처리 층은 끌 수 없다 |
+| 모델 | `--pre --base yolo26s-seg.pt` — yolo26s-seg 앞에 FringeNormalize(v5) 전처리 층. 학습 입력은 원본 이미지. 층 없이는 `--no-pre`, 층 종류는 `-- --pre-layer fn2`·`zn` |
 | 손실 | `--dice 1.0`(마스크 BCE + Dice), `--cls-pw 0.5`(드문 종류 가중), `--mask-ratio 2`. cls(신뢰도) 손실은 BCE(`--cls-loss bce`, 기본) |
 | 학습 | `--batch 16 --epochs 100 --patience 20`, AdamW lr0 0.001 cosine (train_defects 기본) |
 | 증강 | train_defects 기본: mosaic 0, fliplr·flipud 0.5, hsv 0.03/0.8/0.6, 회전 ±10°, 이동 0.15, scale 0.7, copy_paste 0.1, bgr 0.05 + albumentations |
@@ -78,7 +84,15 @@ scripts/defect_train.sh DATA.yaml my_y26m_20261112 -- --base yolo26m-seg.pt --pr
 scripts/defect_train.sh DATA.yaml my_896_20261112 --imgsz 896 -- --batch 8 --no-amp
 # cls(신뢰도) 손실 교체: focal = BCE×|t−σ|^γ (--focal-gamma, 기본 1.5) / ce = 배경 클래스를 덧붙인 softmax CE
 scripts/defect_train.sh DATA.yaml my_focal_20261112 -- --cls-loss focal
+# seed 바꾸기 (기본 0). 층이 있는 run 은 새 헤드 초기값도 이 seed 로 고정된다
+scripts/defect_train.sh DATA.yaml my_s1_20261211 -- --seed 1
+# 전처리 층 종류: fn(기본, v5) / fn2(선형 연산 회전 방향을 고친 판) / zn(국소 z 정규화만)
+scripts/defect_train.sh DATA.yaml my_fn2_20261211 -- --pre-layer fn2
+# 층 없이(raw), 마지막 epoch(last.pt)로 평가 → 평가 TAG my_raw_20261211_last
+scripts/defect_train.sh DATA.yaml my_raw_20261211 --no-pre --eval-weights last
 ```
+
+- 층 종류(`--pre-layer`)·출력(`--pre-out`)의 뜻과 제약(fn2 는 동적 H×W ONNX 내보내기가 안 되고 ONNX·TensorRT 미검증, zn 은 `--pre-out z3` 만)은 `docs/manual.md` 의 "4범주 결함 학습 — 전처리 층 포함" 절.
 
 - `--cls-loss` (scripts/defect_losses.py): yolo26 은 objectness 가 없고 conf = 클래스 로짓 sigmoid 다. 원본 cls 손실은 요소별 BCE(정답값 = TAL 정렬 점수, 0\~1)이고
   옵션은 그 요소별 함수만 바꾼다 — cls-pw 가중·정규화·one2many/one2one 두 분기에 그대로 적용되고 모델 구조·ONNX·추론(sigmoid)은 같다.
@@ -93,10 +107,12 @@ scripts/defect_train.sh DATA.yaml my_focal_20261112 -- --cls-loss focal
 - 학습이 끝나면 종료 코드를 본다. 0 이 아니면 로그 끝이 ultralytics final_eval 의 `Input type (torch.cuda.FloatTensor) and weight type (torch.cuda.HalfTensor)` 오류인지 확인한다.
   이 오류는 마지막 검증에서만 나고 best.pt 는 정상 저장되므로 "무해 — 계속" 을 적고 넘어간다.
   그 밖의 이유(cuDNN 오류·메모리 부족·kill)로 멈췄으면 "학습이 중간에 멈춤" 을 적고 **평가하지 않고** 끝난다.
-- `--no-eval` 이 아니면 `defect_eval.sh NAME RUNS/NAME/weights/best.pt` 를 학습과 같은 `--imgsz`·`--device`·`--tests` 로 돌린다.
+- `--no-eval` 이 아니면 `defect_eval.sh NAME RUNS/NAME/weights/best.pt` 를 학습과 같은 `--imgsz`·`--device`·`--tests` 로 돌린다
+  (`--eval-weights last` 면 `defect_eval.sh NAME_last RUNS/NAME/weights/last.pt`).
   평가 진행·요약 줄은 화면과 `RUNS/NAME.log` 에 붙고, 자세한 평가 출력은 `RUNS/eval_<t>_NAME.log` 등 평가 로그에 따로 남는다.
+- 이 평가는 `--dump` 없이 돈다. `defect_exp_summary.py` 의 부트스트랩·0.01 격자 운영점이 필요하면 `defect_eval.sh … --dump` 로 다시 평가한다.
 
-종료 코드: 0 = 학습·평가 끝 / 1 = 데이터 yaml 없음, 이미 있는 NAME, 학습 중간 멈춤, best.pt 없음, 평가 단계 실패 / 2 = 모르는 옵션이나 test 이름 (둘 다 학습 전에 멈춤).
+종료 코드: 0 = 학습·평가 끝 / 1 = 데이터 yaml 없음, 이미 있는 NAME, 학습 중간 멈춤, 평가할 가중치(best.pt·last.pt) 없음, 평가 단계 실패 / 2 = 모르는 옵션이나 test 이름, `--eval-weights` 값 오류 (모두 학습 전에 멈춤).
 평가 단계만 실패했으면 학습은 끝난 것이므로 `defect_eval.sh NAME …/best.pt` 로 평가만 다시 돌린다.
 
 멈추거나 이어 가기:
@@ -106,6 +122,8 @@ scripts/defect_train.sh DATA.yaml my_focal_20261112 -- --cls-loss focal
   Dice 가중·cls 손실(`--cls-loss`)은 저장되지 않아 이번 명령 값이 쓰이므로, 처음에 `-- --dice 0.5`·`-- --cls-loss focal` 을 줬다면 이어 갈 때도 같이 준다.
 - 직접 멈출 때는 `pgrep -af train_defects.py` 로 나오는 목록 중 **가장 먼저 시작한 PID**(나머지는 데이터 로더 워커)를 `kill <PID>` 한다.
   스크립트는 "학습이 중간에 멈춤" 을 적고 평가 없이 끝나고, 워커도 따라 종료된다. 넓은 패턴(`pkill -f …`)으로 죽이지 않는다.
+- `RUNS/NAME` 폴더가 이미 있으면 (`--resume` 이 아니면) 시작하지 않는다 (raw 도 같다). 거부 메시지로 다음 할 일을 알려 준다:
+  `RUNS/NAME/weights/last.pt` 가 있으면 다른 NAME 을 쓰거나 `--resume` 으로 이어 간다. last.pt 가 없으면(첫 epoch 전에 멈춰 층 yaml·init.pt 만 남은 폴더) `--resume` 도 안 되니 폴더를 지우고 다시 실행한다.
 - 같은 NAME 으로 처음부터 다시 하려면 `RUNS/NAME/`·`RUNS/NAME.log` 를 지우거나 옮긴 뒤 실행한다.
 
 ---
@@ -113,7 +131,7 @@ scripts/defect_train.sh DATA.yaml my_focal_20261112 -- --cls-loss focal
 ## `defect_eval.sh` — 평가
 
 ```bash
-scripts/defect_eval.sh TAG WEIGHTS [--imgsz 640] [--tests "newtest oldtest"] [--device 0] [--ultralytics DIR] [--limit N]
+scripts/defect_eval.sh TAG WEIGHTS [--imgsz 640] [--tests "newtest oldtest"] [--device 0] [--ultralytics DIR] [--limit N] [--dump]
 ```
 
 모델 하나를 test 셋마다 `scripts/eval_defects.py` 로 세 번 평가해 비교용 CSV 를 남긴다.
@@ -127,6 +145,8 @@ scripts/defect_eval.sh TAG WEIGHTS [--imgsz 640] [--tests "newtest oldtest"] [--
 | `--device` | `0` | GPU 번호 (ONNX 는 CPU 로 돈다) |
 | `--ultralytics DIR` | 없음 | ultralytics 사본이 필요한 모델(SLF-YOLO 등)이면 그 사본 폴더를 `PYTHONPATH` 앞에 붙인다 |
 | `--limit N` | `0`(전부) | 파일 이름순 앞 N 장만. 돌아가는지 확인용이다. 결과 이름이 `TAG_limitN` 이 되어 실제 결과를 덮어쓰지 않는다. 프레임 몇 개만 들어가므로 수치는 쓰지 않는다 |
+| `--dump` | 꺼짐 | ① 단계에 프레임·인스턴스 덤프를 붙인다 → `frames_<t>_<TAG>.csv`, `insts_<t>_<TAG>.csv` (아래). `defect_exp_summary.py` 가 읽는다 |
+| `RUNS` (환경변수) | `SLD/runs` | 결과 폴더 |
 
 test 셋:
 
@@ -151,6 +171,26 @@ test 셋:
 | ① 4범주 | (기본) | `eval_<t>_<TAG>.csv`, `rates_<t>_<TAG>.csv`, 로그 `eval_<t>_<TAG>.log` | 종류별 AP50·AP50-95·P·R·F1 / 종류별 패치·프레임 미검·과검·혼동 |
 | ② 불량 유무 | `--agnostic` | `eval_agn_<t>_<TAG>.csv`, `rates_agn_<t>_<TAG>.csv`, 로그 `rates_agn_<t>_<TAG>.log` | 종류를 묻지 않은 AP50 / 미검·과검 — **주 지표** |
 | ③ 종류별, 검출 종류 무관 | `--rates-anyclass` | `rates_anyclass_<t>_<TAG>.csv`, 로그 같은 이름 `.log` | 그 종류 결함을 다른 종류로라도 잡았으면 미검이 아닌 것으로 |
+| (`--dump` 일 때) ① 에 덧붙음 | `--dump-frames`, `--dump-insts` | `frames_<t>_<TAG>.csv`, `insts_<t>_<TAG>.csv` | 프레임마다·정답 인스턴스마다 한 줄. 임계값을 나중에 바꿔 다시 세거나 부트스트랩할 때 |
+
+덤프 열 (`eval_defects.py` 설명과 같다):
+
+| 파일 | 열 | 뜻 |
+|---|---|---|
+| `frames_` (프레임마다) | `model`, `frame`, `n_tiles` | 모델 TAG, manifest 의 frame, 타일 수 |
+| | `has_defect` | not_defect 를 뺀 정답이 있으면 1 |
+| | `n_gt_<클래스>`, `n_gt_nd` | 클래스별 정답 수, 정답 not_defect 수 |
+| | `max_conf`, `max_conf_<클래스>` | 결함 검출(conf ≥ 0.001 전부, not_defect 제외)의 최고 conf, 없으면 0 |
+| | `n_det_03` | conf ≥ 0.3 결함 검출 수 |
+| | `max_conf_nd`, `n_nd_03` | not_defect 검출의 최고 conf, conf ≥ 0.3 수 |
+| `insts_` (정답 인스턴스마다, not_defect 제외) | `model`, `frame`, `stem`, `cls`, `area_px` | 위치·클래스·면적(타일 픽셀) |
+| | `matched_conf` | 같은 클래스 검출과의 평가 매칭(마스크 IoU ≥ 0.5)에서 짝이 된 검출의 conf, 없으면 0 |
+| | `matched_conf_any` | 클래스 무관 매칭(`--agnostic` 과 같은 규칙)에서 짝이 된 검출의 conf |
+| | `nd_conf` | 이 인스턴스와 IoU ≥ 0.5 인 not_defect 검출의 최고 conf (실결함을 not_defect 로 낸 것) |
+
+- conf t 의 프레임 미검 = `has_defect=1` 이고 `max_conf < t`, 과검 = `has_defect=0` 이고 `max_conf ≥ t`. ①②③ 의 frame·ALL 행과 모든 conf 에서 건수가 같다.
+- 인스턴스는 `matched_conf ≥ t` 면 conf t 에서 tp(①의 클래스별 tp 와 같다), `matched_conf_any ≥ t` 면 ② 의 tp 와 같다.
+- 1클래스 test(정답이 `defect` 하나, 예: 옛 고정식 사람 라벨)에서 여러 클래스 모델의 클래스 일치 값(`max_conf_defect`, `matched_conf`, ①의 클래스·ALL 행)은 모델 0번 클래스만 본 값이라 뜻이 없다. `max_conf`·`has_defect`·`matched_conf_any` 만 쓴다.
 
 - **not_defect 는 기본으로 뺀다.** 5클래스 test·모델이면 `eval_defects.py` 가 이름이 `not_defect` 인 클래스를 정답·검출에서 빼고 4범주로 센다 (`--agnostic` 에서도 결함으로 합치지 않는다). 뺀 수는 평가 로그에 `not_defect 제외: …` 한 줄.
   not_defect 자체를 보려면 `eval_defects.py … --keep-not-defect`, 이름이 없는 `.onnx` 의 not_defect 검출을 빼려면 `eval_defects.py … --nd-id 4` 를 직접 돌린다 (`defect_eval.sh` 에는 두 옵션이 없다).
@@ -176,6 +216,8 @@ scripts/defect_eval.sh field_20261112 /path/segment_model.onnx --imgsz 448
 scripts/defect_eval.sh my_model_20261112 ~/jhw/data/SL_defects/runs/my_model_20261112/weights/best.pt --tests "newtest1120=~/jhw/data/SL_defects/p23_tile640_20261120/test"
 # 돌아가는지만 확인 (결과는 my_model_20261112_limit150)
 scripts/defect_eval.sh my_model_20261112 ~/jhw/data/SL_defects/runs/my_model_20261112/weights/best.pt --tests newtest --limit 150
+# 덤프까지 (defect_exp_summary.py 용), 결과는 시험 폴더에
+RUNS=~/jhw/data/_work_<주제>_<날짜>/runs scripts/defect_eval.sh my_model_20261211 …/best.pt --tests "newtest fieldtest" --dump
 ```
 
 SLF 는 2026-11-10 에 `pro` 환경으로 돌렸다. 기본 `yolo_mask_reviewer` 환경 + `--ultralytics` 로 도는지는 아직 확인하지 않았다.
@@ -259,6 +301,153 @@ python scripts/compare_defect_models.py "A=p23_20261108" "SLF=slf_20261110" "B=p
 # 새 test 하나만, 과검 기준을 바꿔서 (그림은 OUT 옆 fig/ 에 생긴다)
 python scripts/compare_defect_models.py "A=p23_20261108" "새=my_model_20261112" --tests newtest --over 0.03 0.05 \
     --out ~/jhw/data/SL_defects/docs/defect_model_comparison_my_model_20261112.md
+```
+
+---
+
+## `defect_exp_summary.py` — 구성 × seed 요약
+
+```bash
+python scripts/defect_exp_summary.py --config "fn=fn_s0,fn_s1" --config "raw=raw_s0,raw_s1" --ref "p23=p23_20261211" \
+    --baseline fn --tests newtest fieldtest [--runs RUNS] [--over 0.05 fieldtest=0.5] [--match-miss-to TAG] \
+    [--agnostic-tests 이름 …] [--conf 0.3] [--step 0.01] [--boot 10000] [--boot-seed 0] --out FILE.md
+```
+
+같은 구성(데이터·층 등)을 seed 만 바꿔 여러 번 학습한 결과를 한 md 로 묶는다. `compare_defect_models.py` 가 모델 하나씩 비교한다면, 이것은 seed 평균과 구간으로 "차이가 우연인지" 를 본다.
+
+| 인자·옵션 | 기본 | 뜻 |
+|---|---|---|
+| `--config 이름=TAG1,TAG2,…` | (여러 개) | seed 묶음. 값 = seed 별 값의 평균, 괄호 안에 seed 별 값 |
+| `--ref 이름=TAG` | (여러 개) | seed 없는 참고 모델 (p23, 현장 ONNX 등) |
+| `--baseline 이름` | (필수) | 부트스트랩 Δ 와 운영점 (b) 의 기준. `--config`·`--ref` 이름 중 하나 |
+| `--tests` | `newtest fieldtest` | 요약할 test 이름 (파일 이름의 `<t>`) |
+| `--runs` | `~/jhw/data/SL_defects/runs` | 평가 결과 폴더 |
+| `--conf` | `0.3` | ①·③·⑤ 의 conf. `--step` 격자 위의 값이어야 한다 |
+| `--over X [test=X …]` | `0.05` | 운영점 (a) 의 과검 상한. `test=X` 로 test 별 값 |
+| `--match-miss-to TAG` | baseline | 운영점 (b) 의 목표 미검 건수를 이 TAG 의 conf 0.3 미검 건수로 (기본은 baseline 의 seed 평균) |
+| `--agnostic-tests` | 없음 | 클래스별 칸을 생략할 test. 1클래스 test 는 주지 않아도 자동 생략 (아래) |
+| `--step` | `0.01` | 운영점 conf 격자 간격 (덤프가 있을 때) |
+| `--boot`, `--boot-seed` | `10000`, `0` | 부트스트랩 횟수·난수 seed |
+| `--out` | (필수) | 만들 md |
+
+입력 (`RUNS` 에서 TAG·test 마다 찾는다):
+
+| 파일 | 쓰는 곳 |
+|---|---|
+| `frames_<t>_<TAG>.csv`, `insts_<t>_<TAG>.csv` | `defect_eval.sh --dump` 의 덤프. 있으면 모든 표와 부트스트랩을 이것으로 |
+| `rates_agn_<t>_<TAG>.csv` | 덤프가 없을 때 conf 0.3 프레임 미검·과검과 운영점 (0.05 격자) |
+| `eval_<t>_<TAG>.csv`, `eval_agn_<t>_<TAG>.csv` | AP50 (4범주 ALL·클래스별, 불량 유무), 덤프가 없을 때 재현율 |
+| `eval_<t>_<TAG>.log` | 덤프가 없을 때 not_defect 검출 수 (conf ≥ 0.3) |
+
+md 구성 (test 마다):
+
+| 표 | 내용 |
+|---|---|
+| ① conf 0.3 프레임 | 프레임 미검·과검 (불량 유무, not_defect 검출 제외 = `rates_agn` 의 frame·ALL). `[건수/분모]` |
+| ② 운영점 | (a) 과검 ≤ X 가 되는 가장 낮은 conf 의 미검과 그 conf, (b) 기준 모델과 미검 건수를 맞춘(≤ 목표) 가장 높은 conf 의 과검과 그 conf — 실결함을 같은 수만큼 잡을 때 과검 |
+| ③ 인스턴스 재현율 | conf 0.3 검출과 IoU ≥ 0.5 로 짝 지어진 정답 비율. 클래스별·4범주(클래스 일치)·종류 무관 |
+| ④ AP50 | 4범주 ALL·클래스별, 불량 유무 |
+| ⑤ not_defect 흡수 | 실결함에 겹친 not_defect 검출 수, 그중 종류 무관으로도 놓친 수, not_defect 검출이 있는 미검·무결함 프레임 수, not_defect 검출 총수 |
+| 짝 부트스트랩 Δ | 구성 − baseline 의 conf 0.3 미검·과검, 운영점 (a)·(b) 차이와 95% 구간 |
+
+표 읽는 법:
+
+- seed 묶음 칸 = seed 평균, 괄호 = seed 별 값.
+- 부트스트랩: test 의 프레임을 복원추출해 같은 표본으로 모든 모델을 다시 센다(짝). 운영점 conf 와 (b) 의 목표 건수도 표본마다 다시 고른다. 95% 구간은 백분위, `*` = 구간이 0 을 벗어남.
+  **프레임만 복원추출하므로 seed 간 변동은 구간에 들어가지 않는다** — seed 차이는 괄호 안 값으로 따로 본다.
+- 운영점 지표는 계단식이라 횟수가 적으면 구간 끝이 난수에 따라 흔들린다 (fieldtest 2,000회에서 ±0.01\~0.02). 그래서 기본 10,000회.
+- 부트스트랩에는 baseline 과 덤프·프레임 목록이 같은 구성만 들어간다. 덤프가 없거나 프레임이 다른 구성은 그 행만 `-` 이고 표 아래에 이름과 이유가 나온다.
+  `--match-miss-to` 의 덤프가 없거나 프레임이 다르면 (b) 열만 `-`. baseline 에 덤프가 없으면 부트스트랩 표 전체를 생략한다.
+- 덤프가 없는 TAG 는 `rates_agn` 의 0.05 격자로 운영점을 고르고 `‡` 를 붙인다. `†` = 조건을 못 맞춰 격자 끝값을 쓴 칸.
+- 1클래스 test(정답 클래스가 `defect` 하나, 예: 옛 고정식 평가셋)는 자동으로 클래스별 칸을 생략하고 종류 무관 값만 낸다 (클래스 일치 값은 모델 0번 클래스만 본 값이라 뜻이 없다).
+
+예 (큐의 TAG 규칙대로 last.pt = NAME):
+
+```bash
+python scripts/defect_exp_summary.py --runs ~/jhw/data/SL_defects/runs \
+    --config "fn=cls5_y26s_640_fn_dice_fmix_s0_20261211,cls5_y26s_640_fn_dice_fmix_s1_20261211" \
+    --config "raw=cls5_y26s_640_raw_dice_fmix_s0_20261211,cls5_y26s_640_raw_dice_fmix_s1_20261211" \
+    --ref "p23=p23_20261211" --baseline fn --tests newtest fieldtest fixedtest --over 0.05 fieldtest=0.5 \
+    --out ~/jhw/data/SL_defects/docs/<요약>.md
+```
+
+---
+
+## `defect_exp_queue.py` — 실험 큐
+
+```bash
+python scripts/defect_exp_queue.py JOBS.tsv [--gpus 0 1] [--runs D/runs] [--state STATE.json] [--epochs 100] [--only 이름 …] [--retry-failed] [--dry-run]
+python scripts/defect_exp_queue.py REFS.tsv --eval-only [...]       # 학습 없이 평가만
+python scripts/defect_exp_queue.py --status --state STATE.json      # 상태 표
+python scripts/defect_exp_queue.py --drain  --state STATE.json      # 지금 작업까지만 하고 멈춤
+python scripts/defect_exp_queue.py --stop   --state STATE.json      # 지금 멈춤 (학습은 다음에 --resume 으로 이어 감)
+```
+
+작업 목록의 학습을 GPU 마다 일꾼 하나로 순서대로 돌리고, 학습이 끝나면 last.pt·best.pt 를 `--dump` 로 평가한다. 파이썬 표준 라이브러리만 쓴다.
+
+| 옵션 | 기본 | 뜻 |
+|---|---|---|
+| `--gpus` | `0 1` | GPU 번호(nvidia-smi). GPU 마다 일꾼 하나 |
+| `--runs` | `~/jhw/data/SL_defects/runs` | run·평가 결과 폴더 (`defect_eval.sh` 에 `RUNS` 로 넘김) |
+| `--state` | 작업 목록 옆 `state.json` | 상태 파일. `--status`·`--drain`·`--stop` 에도 같은 것을 준다 |
+| `--epochs` | `100` | 학습 epoch |
+| `--only` | 전부 | 이 name/tag 만 |
+| `--retry-failed` | 꺼짐 | '실패' 작업도 다시 (학습이 끝난 작업은 평가만) |
+| `--dry-run` | 꺼짐 | 할 일과 명령만 출력 (상태 파일을 바꾸지 않음) |
+| `--eval-only` | 꺼짐 | 목록이 평가만 목록 |
+
+작업 목록 (탭 구분, `#` 줄·빈 줄·첫 열이 `name`/`tag` 인 머리줄은 건너뜀):
+
+| 종류 | 열 |
+|---|---|
+| 학습 | `name  data_yaml  pre  seed  tests  extra  [tests_best]` |
+| 평가만 (`--eval-only`) | `tag  weights  tests  imgsz  extra_eval` |
+
+- `pre` 는 `raw`(층 없음)·`fn`·`fn2`·`zn`. raw 가 아니면 `--pre --pre-layer <pre>` 로 학습한다.
+- `tests` 는 `defect_eval.sh --tests` 값(공백 구분). `extra` 는 `train_defects.py` 에, `extra_eval` 은 `defect_eval.sh` 에 덧붙는다. 평가만 목록의 `imgsz` 를 비우면 640.
+- `tests_best` 는 best.pt 평가의 test. 비우면 `tests` 와 같고, `-` 면 best.pt 평가를 하지 않는다 (val 이 test 와 같은 구성 등).
+
+학습 레시피는 `defect_train.sh` 와 같다 (yolo26s-seg, Dice 1.0, cls-pw 0.5, mask-ratio 2, imgsz 640, batch 16). 다른 점:
+
+| 항목 | 큐 | `defect_train.sh` |
+|---|---|---|
+| 조기 종료 | `--patience 0` (끔, epoch 끝까지) | patience 20 |
+| 데이터 로더 | `--workers 4` | train_defects 기본 8 |
+| seed | 목록의 `seed` 열 | 0 (`-- --seed N` 으로) |
+| 평가 | last·best 둘 다, `--dump` | best 또는 last 하나, 덤프 없음 |
+| 실행 | `lim.sh -m 20`(학습)·`-m 8`(평가), 같은 GPU 는 잠금 `train-gpuG` 공유 | 직접 (lim 은 사용자가 감쌈) |
+
+**TAG 규칙이 `defect_train.sh` 와 반대다.**
+
+| | last.pt | best.pt |
+|---|---|---|
+| 큐 | `NAME` | `NAME_best` |
+| `defect_train.sh` | `NAME_last` | `NAME` |
+
+평가만 목록은 TAG = `tag` 열. `defect_exp_summary.py` 에 넘길 때 두 규칙을 섞지 않는다.
+
+이어 가기와 확인:
+
+- 상태 '완료' 는 건너뛴다. '실패' 는 `--retry-failed` 일 때만 다시 한다.
+- `RUNS/NAME/weights/last.pt` 가 있고 학습이 안 끝났으면 `--resume` 으로 이어 간다. 끝났으면(results.csv 의 마지막 epoch = args.yaml epochs) 평가만 한다.
+- `RUNS/NAME` 폴더는 있는데 last.pt 가 없으면 `RUNS/NAME_failed_<k>` 로 옮기고 새로 시작한다 (지우지 않음).
+- **batch 16 확인**: args.yaml 의 batch 가 16 이 아니거나, 로그에 첫 epoch OOM 자동 축소(`Reducing to batch=`)가 찍히면 그 학습을 끝내고(PID 로) 실패로 둔다.
+- 끝의 final_eval half/float 오류는 `defect_train.sh` 처럼 무해로 통과한다.
+- 같은 train 캐시를 쓰는 학습이 동시에 캐시를 만들지 않게 학습 시작은 한 번에 하나씩 한다.
+- 작업마다 run 잠금(`~/.cache/defect_exp_queue/`)을 잡는다. 실행기가 강제로 죽어 학습이 고아로 남아도, 새 실행기는 그 프로세스가 끝날 때까지 기다렸다가 run 폴더를 다시 보고 할 일을 정한다.
+- `--stop` 이면 돌던 작업을 '중단' 으로 두고, 다시 띄우면 이어 간다. nohup 으로 띄우면 SIGHUP(터미널 닫힘)은 무시한다.
+- 상태 값: 대기 / 학습 / 평가 / 완료 / 실패 / 중단 / 건너뜀(평가만 목록의 가중치가 아직 없음 — 다시 띄우면 다시 본다).
+
+**큐가 도는 동안 `scripts/` 의 학습·평가 스크립트와 `lim.sh` 를 고치지 않는다.** bash 는 실행 중에 파일을 읽고, 파이썬은 작업마다 새로 읽기 때문이다.
+실행기는 작업을 가져갈 때마다 `train_defects.py`·`defect_train.sh`·`defect_eval.sh`·`eval_defects.py`·`defect_models.py`·`preprocess_torch.py`·`defect_losses.py`·`defect_exp_queue.py`·`lim.sh` 의 md5 를 시작 때와 비교해,
+바뀌었으면 새 작업을 받지 않고 지금 작업만 끝낸 뒤 멈춘다 (`--status` 에 표시). 고쳐야 하면 `--drain` 으로 지금 작업을 끝낸 뒤 고치고 다시 띄운다.
+
+띄우기 (진행 로그는 `queue.out`, 작업 로그는 `RUNS/<name>.log`):
+
+```bash
+cd <작업 폴더> && setsid nohup ~/anaconda3/envs/yolo_mask_reviewer/bin/python -u ~/jhw/yolo_mask_reviewer/scripts/defect_exp_queue.py \
+    jobs.tsv --gpus 0 1 --runs ~/jhw/data/SL_defects/runs --state $PWD/state.json > queue.out 2>&1 < /dev/null &
+python scripts/defect_exp_queue.py --status --state <작업 폴더>/state.json
 ```
 
 ## 지표

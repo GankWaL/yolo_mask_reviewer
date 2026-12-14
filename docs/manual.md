@@ -461,13 +461,107 @@ python scripts/merge_review_parts.py --apply-recheck RECHECK --out OUT   # 재�
 이미지는 새로 쓰는 파일이다(임시 파일 → `os.replace`). 평가는 `eval_defects.py OUT/test ... --imgsz 640 --rates` (manifest `frame` 열로 프레임 단위 미검·과검).
 클래스 이름(yaml 의 names, manifest 의 classes·code)은 MERGED 의 `dataset.yaml` 에서 읽는다 (4범주 또는 5클래스). not_defect 도 다른 클래스처럼 타일 라벨로 들어간다.
 투사 줄무늬가 없는 그림(고정식)은 `--min-pattern 0` 으로 라벨 없는 타일도 버리지 않는다. 프레임 목록은 `split_field_objects.py`(아래)의 `test_frames.txt`·`val_frames.csv` 를 그대로 줄 수 있다.
+`--scale S`: 창 크기를 manifest `width,height` 대신 원본 `w,h` 의 각 변 max(32, round(변·S/32)·32) 로 정한다 (창을 만들 때와 같은 32 배수 규칙). 안 주면 manifest 값(0.714 배)이다.
+`S=0.714` 면 manifest 값과 같고, `S=1.0` 이면 원본 배율 타일이 된다. 라벨은 창 정규화 좌표라 배율과 무관하다. 주면 `OUT/data.yaml` 에 `scale:` 키가 붙는다.
 
 ```bash
-python scripts/make_window_tiles.py MERGED --raw RAW_FRAMES --out OUT --test-frames test_frames.txt --val-manifest VALID/manifest.csv [--drop-spot 3:60] [--min-pattern 0]
+python scripts/make_window_tiles.py MERGED --raw RAW_FRAMES --out OUT --test-frames test_frames.txt --val-manifest VALID/manifest.csv [--drop-spot 3:60] [--min-pattern 0] [--scale 1.0]
 ```
 
 2026-11-08 `review_fullwin_20261028_p23_20261106` → `SL_defects/p23_tile640_20261108`(+ `_drop3spot60_`), 학습·비교는 `SL_defects/docs/defect_model_comparison_p23_20261108.md`.
 2026-12-10 `field_nd_review_20261207_merged_20261210/{op,f}` → `SL_defects/p23_fieldnd_tile640_5cls_20261210/{field_op,field_f}` (5클래스, 고정식은 `--min-pattern 0`).
+2026-12-11 고정식 창의 0.714 배·1.0 배(`--scale 1.0`) 타일 → `SL_defects/fieldnd_exp_tile640_20261211/{f0714,f10}` (구성은 그 폴더 `README.md`).
+
+### 원본 프레임 패턴 창 → 640 타일 모델 자동 라벨 (`scripts/autolabel_defect_windows.py`, 2026-12-12)
+
+현장 수집 창(`field_collect_*/windows.csv`)을 640 타일 결함 모델(.pt, 5클래스·4클래스)로 자동 라벨링해, 검수 툴로 열 수 있는 폴더와 프레임 좌표 검출 표를 만든다.
+입력은 학습 타일과 화소 단위로 같다 (`make_window_tiles.py` 와 같은 창 크기 규칙·INTER_AREA·0 채움·타일 시작점). 추론은 `eval_defects.PtDetector`(평가와 같은 conf 0.001·retina_masks·max_det 50·마스크 > 0.5).
+
+| 단계 | 내용 |
+|---|---|
+| 창 | `--windows` 표의 창. `--all-instances` 면 프레임마다 마스킹 ONNX(`--masking-robot`, `--masking-fixed`)를 다시 돌려 표에 없는 패턴 인스턴스 창을 더한다 (고정식은 점수 ≥ `--fixed-inst-min` 0.5, 기존 창과 같은 좌표는 건너뜀, stem `new_<frame>_<x>_<y>` — 같은 프레임에 x·y 가 같은 새 창이 또 있으면 `new_<frame>_<x>_<y>_<w>_<h>`) |
+| 제품 짝 (`--fixed-poses`, `--fixed-tracking`) | 고정식 새 창에만. rov 추적 단계처럼 task 포즈를 투영해 인스턴스 실루엣까지 거리 ≤ `max_match_distance_mm`(70) × px/mm 인 task 가 없으면 창을 만들지 않는다 (배경 판·레일 반복 검출 방지, 2026-12-14). 아래 "제품 짝" 참고 |
+| 배율 | 로봇 `--robot-scale`, 고정식 `--fixed-scale`. **모델이 그 장비를 학습한 배율과 맞춘다** (fmix 계열 고정식 0.714, fmix10 계열 1.0) |
+| 타일 | 640, stride 320. 로봇은 패턴 비율 < `--min-pattern-robot`(0.1) 타일을 추론하지 않는다 (학습의 "라벨 있으면 남김" 은 추론에 해당 없음). 고정식은 `--min-pattern-fixed` 0 이라 전부 |
+| 창 합치기 | conf ≥ `--conf-keep`(0.05) 타일 검출을 창 좌표로. conf 내림차순, 대표와만 견줘 마스크 IoU ≥ 0.1 또는 교집합 ÷ 작은 쪽 ≥ 0.5 면 같은 자국. 클래스·conf = 대표, 마스크 = 대표 클래스 검출의 합집합, 갈린 클래스는 `cls_votes`. 이어서 묶음끼리 같은 규칙을 **같은 클래스끼리만 1회** 더 (대표가 타일에 잘린 조각이면 반대쪽 조각이 합집합에만 닿아 남기 때문). 이 결과가 labels_auto 와 dets.csv 의 poly·mask (라벨 파일은 떨어진 조각마다 한 줄) |
+| 프레임 합치기 | 창 검출을 프레임 px(X = x + u·w/W)로 옮겨, 창이 둘 이상인 프레임만 **서로 다른 창의 검출끼리** 같은 규칙으로 한 번 더 (같은 창 검출은 다시 묶지 않는다) |
+| 라벨 | conf ≥ `--conf-label`(0.3) 창 검출 → 창 정규화 YOLO seg, 마스크의 떨어진 조각마다 한 줄 (툴 저장 왕복에서 사라질 작은 것은 검수 그림 px 에서 팽창 → 상자). 클래스 번호는 이름으로 검수 폴더 `dataset.yaml` 에 맞춘다 |
+
+| 출력 (`--out`) | 내용 |
+|---|---|
+| `tile_dets.csv` | 합치기 전 타일 검출: frame_key, stem, tx, ty, cls_id, cls_name, conf, 타일 px 상자 bx·by·bw·bh, area, tile_edge, pattern |
+| `dets.csv` | 프레임에서 합친 검출 1줄 (아래 열) |
+| `frames.csv` | 프레임 1줄. n_tiles·max_conf·max_conf_<클래스>·n_det_03·max_conf_nd·n_nd_03 은 `eval_defects.py --dump-frames` 와 같은 열·뜻 (합치기 전 타일 검출 conf ≥ 0.001, not_defect 는 `_nd` 열로). + n_windows, n_new_windows, n_det, n_label |
+| `windows_used.csv` | 쓴 창 전부(기존 + 새 창). 입력 표의 열 + infer_w·infer_h(추론 창 크기), n_tiles, n_tiles_skip(패턴 부족), n_det, n_label_auto(모델 라벨 줄 수 = 조각 수. 입력 표의 `n_label` = 처음 라벨 수는 그대로 둔다), score(라벨 평균 conf), diff(1 − 처음 라벨과의 합집합 IoU), reproduced(`--all-instances` 때 마스킹 재실행이 그 창을 다시 냈는가) |
+| `review/<folder>/` | images = 원래 창 그림 하드링크, labels = 처음 라벨 복사, labels_auto = 모델 라벨(떨어진 조각마다 한 줄), manifest.csv·dataset.yaml(path 만 고침)·review_state.json(auto 메타 source·score·diff → 툴의 "원본과 차이 큰 순"·"자동 점수 낮은 순" 정렬) |
+| `review/extra_windows/` | 새 창 (`--all-instances`). images = 새로 만든 0.714 배 창 그림, labels = 모델 라벨 |
+| `skipped_instances.csv` | (`--fixed-poses`) 짝이 없어 창을 만들지 않은 인스턴스: frame_key, device, date, 인스턴스 상자 bx·by·bw·bh, 만들었을 창 win_*, score(마스킹 점수), dist_px·limit_px(실루엣까지 거리·허용), near_task, x_sweep_mm, n_tasks |
+
+`dets.csv` 열: frame_key, kind, folder·stem(대표 검출의 창), det_id(프레임 안 conf 순), cls_id·cls_name(모델 클래스), conf(묶음 최고), x·y·w·h(프레임 px 상자), area(프레임 px 넓이),
+n_merged(묶인 타일 검출 수), n_windows(묶인 창 수 — 2 이상이면 mask 는 프레임 합집합, poly 는 대표 창 부분), cls_votes(`클래스:타일 검출 수;…`), tile_edge(묶음의 검출이 모두 타일 경계 2 px 안 = 잘린 조각일 수 있음), label(conf ≥ conf-label),
+poly(대표 창 정규화 폴리곤 — YOLO seg 한 줄의 좌표 부분. 프레임 좌표는 `windows_used.csv` 의 그 창 x·y·w·h 로 X = 창x + nx·창w, Y = 창y + ny·창h), mask(프레임 px 상자 크기 packbits base64, `make_field_review_windows.mb_decode(s, w, h)`).
+큰 not_defect 의 mask 는 수십만 글자라 파이썬 `csv` 로 읽을 때 `csv.field_size_limit(2**31 - 1)` 이 필요하다 (기본 상한 131,072).
+고정식을 1.0 배로 추론해도 라벨은 정규화 좌표라 0.714 배 창 그림에 그대로 맞는다.
+
+결과는 프레임 단위로 흘려 쓴다 (`frames.csv` 한 줄이 마지막). 같은 `--out` 으로 다시 돌리면 끝난 프레임은 건너뛰고, 옵션이 다르면 멈춘다(`run.yaml`). `--limit N` 은 전체에서 고르게 N 프레임.
+창 표가 field_collect 형식이 아니면 `folder, stem, frame_key, x, y, w, h, width, height, kind` 열을 가진 표를 만들고 `--src-root` 로 창 그림 폴더의 뿌리를 준다.
+
+```bash
+OMP_NUM_THREADS=4 CUDA_VISIBLE_DEVICES="" ~/jhw/claude-harness/bin/lim.sh -m 8 -- python scripts/autolabel_defect_windows.py \
+    --windows FC/windows.csv --frames FC_raw/images --model fmix=RUNS/<run>/weights/last.pt --robot-scale 0.714 --fixed-scale 0.714 --out OUT \
+    [--all-instances --masking-robot ~/jhw/rov-deploy/config/tasker/robot_tasker/defect_detector/model/masking_model.onnx \
+     --masking-fixed ~/jhw/rov-deploy/config/tasker/fixed_camera_tasker/defect_detector/model/masking_model.onnx \
+     [--fixed-poses POSES.csv --fixed-tracking ~/jhw/rov-deploy/config/tasker/fixed_camera_tasker/defect_detector/tracking.yaml]] [--limit 60]
+# GPU 로 돌릴 때는 CUDA_VISIBLE_DEVICES="" 를 빼고: lim.sh -m 8 -g 0 -- python scripts/autolabel_defect_windows.py … --device 0
+```
+
+**제품 짝 (`--fixed-poses POSES.csv --fixed-tracking tracking.yaml`, `--all-instances` 와 함께)**
+
+- 계산은 rov `tracking_block.cpp` 와 같다: task 포즈(베이스 mm)를 왜곡 포함 투영 → 인스턴스 실루엣까지 거리(실루엣 안 0, 밖은 외곽 윤곽까지 최단 px) → 가장 가까운 task 의 거리 ≤ 70 mm × 그 깊이의 px/mm 이면 짝. 후보(is_candidate) task 도 넣는다 (후보와 짝지어진 마스크도 제품 위).
+- rov 와 다른 점: 카메라 외부 파라미터는 그 프레임 촬영 때 값(포즈 표의 cam_*)을 쓴다 (내부 파라미터·허용은 yaml). 포즈 표의 `x_sweep_mm` > 0 프레임은 task 를 벨트 방향 ±x_sweep_mm 옮긴 점까지 보고 하나라도 허용 안이면 짝 — 저장 포즈로 현장 판정이 그대로 재현되지 않는 터널 시기(08-24\~09-02)와 후보 포즈가 없는 DB 묶음 프레임에 쓴다.
+- 포즈 표 1줄 = 프레임 × task: frame_key, device, date, source(meta·db), x_sweep_mm, task_id, is_candidate, object_name, x_mm·y_mm·z_mm, cam_x_mm·cam_y_mm·cam_z_mm, cam_qw·cam_qx·cam_qy·cam_qz (카메라 → 베이스). field_collect_20261209 용은 `field_collect_20261209_autolabel_20261212/fixed_task_poses_20261214.csv`.
+  이 표에서 터널 시기 301 프레임(task z 가 260\~295 mm 로 저장된 프레임)은 z 를 0(벨트 면)으로 바꿨다. 그대로 두면 task 가 측면 카메라보다 높이 투영되고 허용이 수천 px 이상으로 커져 배경 판·천장 조명도 짝이 된다.
+- 포즈 표에 없는 프레임은 지금처럼 창을 만들고 `windows_used.csv` 의 `task_match` 를 `nopose` 로 둔다 (짝 있는 새 창은 `matched`·`matched_sweep`). 로봇 프레임과 입력 표의 기존 창은 건드리지 않는다 (`reproduced` 도 짝 여부와 상관없이 센다).
+- 실행 끝에 카메라별 건너뛴 인스턴스 수를 찍고, 목록은 `skipped_instances.csv`. 두 옵션을 주면 `run.yaml` 에 기록되고, 안 주면 출력이 예전과 같다.
+
+라벨 파일은 창마다 따로 쓴다. 겹친 창 둘에 걸친 자국은 두 창의 라벨 파일에 모두 들어가므로 라벨 파일 줄 수 합은 `dets.csv` 의 label=1 줄 수보다 많다.
+여러 조각으로 나온 마스크는 라벨 파일에 **조각마다 한 줄**(같은 클래스, 면적 순)로 쓴다. 조각을 선으로 이은 다리 폴리곤은 검수 툴이 1px 선까지 칠하고 저장 때 바깥 윤곽 하나로 다시 써 안쪽이 채워지기 때문이다 (2026-12-14). 툴 저장 왕복에 사라지는 작은 조각은 버리고, 남는 조각이 없으면 검출 전체를 팽창 → 상자로 한 줄. `dets.csv` 의 poly 는 예전처럼 검출 1줄(다리 폴리곤)이다.
+
+2026-12-12 검증(CPU): fieldtest·fixedtest·fixedtest10 의 타일이 학습 test 타일과 목록·픽셀 모두 같고(1,615 · 140 · 286), `frames.csv` 가 평가 덤프(`--dump-frames`)와 프레임별로 같다 (conf 차이 < 1e-2, conf 0.3 경계에 걸린 검출 1건만 갈림).
+
+### 모델 자동 라벨 ↔ field_collect 기존 분류 일치도 (`scripts/compare_autolabel_collect.py`, 2026-12-12)
+
+`autolabel_defect_windows.py` 의 `dets.csv`(모델 여럿)를 field_collect 의 기존 분류(`labels.csv`: 판독 유형 18종 + 물방울, 판정 defect/over/unsure, 처음 5클래스)와 라벨 자리마다 짝지어 표·그림으로 낸다.
+기존 라벨은 **검수 전 자동 라벨**이므로 정확도가 아니라 두 자동 분류의 **일치도**로 읽는다 (기존 라벨 누락이 있어 추가 검출 = 과검이 아니고, 로봇 라벨은 모양·존재가 p23 에 기대어 있다).
+
+| 단계 | 내용 |
+|---|---|
+| 범위 | 모든 모델의 `frames.csv` 에 있는 프레임만 (같은 `--limit N` 실행끼리는 같은 프레임). 그 프레임의 FC 창·라벨 줄 전부 |
+| 짝짓기 | FC 라벨 폴리곤(`labels/<stem>.txt` 의 line 번째 줄)을 X = x + nx·w 로 원본 프레임 px 에 칠하고 `dets.csv` mask 와 견준다. 같은 자리 = 마스크 IoU ≥ 0.1 또는 교집합 ÷ 작은 쪽 ≥ 0.5 (autolabel 합치기와 같은 규칙). 라벨 하나에 검출 여럿 → 최고 conf 가 대표 |
+| 임계 t (`--conf` 0.3) | 잡힘 = 짝 중 conf ≥ t 가 있음(클래스 무관), 모델 클래스 = 그중 최고 conf 의 클래스. 결함/과검 = 결함 클래스 짝이 있으면 "결함", not_defect 만이면 "not_defect 만", 없으면 "검출 없음". 일치 = defect ↔ 결함, over ↔ nd 만·검출 없음 |
+| 판정 나눠 보기 | over 줄은 잡힘이 원래 낮고(일치 = 대개 검출 없음) 큰 라벨·상자 꼴·type_conf high 에 몰려 있어, 판정을 합친 비율은 그 구간의 over 몫을 보여 준다. 그래서 1절 구간표는 "defect 잡힘" 열을 함께 내고, 3·7·8절은 defect→결함 · over→nd·없음 을 따로 낸다 (합친 일치율은 3절 마지막 열만). verdict 빈 값은 "판독 없음" |
+| 판단 제외 | `held_units.csv` 중 창이 있는 프레임의 단위 상자(15)와 같은 규칙으로 걸리는 검출은 추가 검출로 세지 않는다 |
+| 추가 검출 | 어느 라벨과도 안 걸린 검출. `extra_windows`(`--all-instances` 새 창) 검출은 따로 센다 |
+| 창 단위 | 검출은 대표 창 + 마스크 절반 이상이 든 창에 속한다. FC 창 "있음" = 판정 defect 인 결함 라벨이 있음, "없음" = not_defect 아닌 라벨이 없음. 결함 라벨이 unsure·판독 없음뿐인 창은 2×2·κ 에서 빼고 따로 센다 |
+| 겹침 (`--flags`) | 학습과 같은 날(`windows.csv` split_unit_lock = train_nd), 같은 제품(`collect_overlap.csv` 제품(object_id)), fixedold 평가셋과 같은 프레임. 구간마다 장비(robot / fixed)별로 나눠 낸다 (클래스 일치·κ 는 판정 defect 인 잡힌 줄만, 판정 열은 defect / over / unsure / 판독 없음). `--flags` 가 없으면 same_day / 그 밖 두 구간만 내고 summary.md 에 적는다 |
+
+| 출력 (`--out`) | 내용 |
+|---|---|
+| `matches_<모델>.csv` | FC 라벨 1줄당: folder, stem, line, kind, type, subtype, verdict, cls_name, type_conf, shape_src, primary, size_win(창 그림 px²)·size_bin·area_frame, 대표 det_id·det_cls·det_conf·iou·contain·det_n_labels(대표 검출이 걸린 라벨 수), n_det·det_list(짝 전부), caught_t·model_cls_t·result_t, flags |
+| `extras_<모델>.csv` | 라벨과 안 걸린 검출 (conf ≥ `--conf-keep` 0.1): 창, 클래스, conf, 넓이, 상자, held(판단 제외), new_window |
+| `summary.md`·`summary.json` | 모델을 열로: 1 잡힘 비율(전체·판정×장비·유형·FC 클래스·폴더·shape_src·크기·type_conf, 구간마다 판정별 줄 수·over 몫·defect 잡힘) 2 클래스 5×5(전체·판정별)·일치율·Cohen κ(판정별) 3 결함/과검 표 4 유형 × 모델 결과 5 추가 검출(창당·클래스·장비, t9_clean 결함 창 비율, 새 창) 6 창 단위 2×2·κ 7 겹침 구간 × 장비 8 `--conf-sweep` 요약, 검산(라벨 줄 수·표 합계) |
+| `fig/` | `confusion_<모델>.png`, `type_result_<모델>.png`(어두운 배경 히트맵), `examples_<모델>_{match,clsdiff,miss,extra}.png`(창 그림에 FC 라벨 초록·모델 검출 주황, 칸 제목의 라벨·검출은 굵게, 미검 칸은 닿았지만 규칙 미달인 검출을 제목에 적음. 표본은 키 md5 순이라 다시 돌려도 같다) |
+
+```bash
+OMP_NUM_THREADS=4 CUDA_VISIBLE_DEVICES="" ~/jhw/claude-harness/bin/lim.sh -m 8 -- python scripts/compare_autolabel_collect.py \
+    --collect FC --dets fmix=OUT_A/dets.csv raw10=OUT_B/dets.csv p23=OUT_C/dets.csv --out CMP \
+    [--conf 0.3] [--conf-sweep 0.1 0.2 0.3 0.5] [--flags collect_overlap.csv] [--n-examples 12]
+```
+
+- 4클래스 모델(p23)도 넣을 수 있다 — not_defect 열이 비고, over 일치는 "검출 없음" 으로만 난다.
+- 모델끼리 처리한 프레임이 하나도 겹치지 않으면 멈춘다 (예: `--limit 60` 실행과 다른 프레임 실행을 함께 넣음).
+- 상자 꼴(over) 라벨의 잡힘만 짝짓기 문턱에 민감하다 (모델 not_defect 는 경계를 따르는 띠라 상자와 IoU 가 낮다). 문턱을 IoU 0.05\~0.2 · 포함 0.3\~0.7 로 바꿔도 상자가 아닌 라벨의 잡힘은 거의 같았다 (2026-12-12, 159 프레임). over 는 3절로 읽는다.
+- 2026-12-12 시험(FC `--limit 60`, 모델 3개): 표 합계가 라벨 줄 98 과 맞았고, 손으로 고른 10줄의 대표 검출·IoU·포함비가 원본 프레임에서 따로 다시 잰 값과 같았다. 60 프레임에 3모델 5초.
 
 ### 현장 검수 통합본을 제품 단위로 train/val/test 분할 (`scripts/split_field_objects.py`, 2026-12-10)
 
@@ -641,30 +735,78 @@ python scripts/defect_models.py --export-unet OUT.onnx --weights state.pt --hw 4
 옵션·출력 파일·표 읽는 법은 별도 매뉴얼 `docs/defect_model_scripts.md`, 데이터 준비부터의 실행 순서는 `~/jhw/data/SL_defects/docs/defect_train_eval_pipeline.md`.
 `--tests` 별칭에 `fieldtest`(`SL_defects/p23_fieldnd_tile640_5cls_20261210/field_op/test`, 현장 로봇 O·P 640 타일)가 더해졌다 (2026-12-10). `defect_train.sh`·`defect_eval.sh` 둘 다 받는다.
 
-### 결함 인스턴스 특징 군집도 (`scripts/defect_feature_cluster.py`, 2026-12-10)
+2026-12-11 에 더해진 것 (자세한 것은 `docs/defect_model_scripts.md`):
+
+| 대상 | 내용 |
+|---|---|
+| `defect_train.sh --no-pre` | 전처리 층 없이(raw) 학습. 층 종류는 `-- --pre-layer fn2` 처럼 넘긴다 |
+| `defect_train.sh --eval-weights best\|last` | 학습 뒤 평가할 가중치. best(기본) 면 평가 TAG = NAME, last 면 `NAME_last` |
+| `defect_eval.sh --dump` | 프레임·인스턴스 덤프 `frames_<test>_<TAG>.csv`·`insts_<test>_<TAG>.csv` 를 더 남긴다 (`eval_defects.py --dump-frames/--dump-insts`) |
+| `RUNS` 환경변수 | 두 셸 스크립트의 결과 폴더 (기본 `SL_defects/runs`) |
+| `scripts/defect_exp_summary.py` | 구성 × seed 평가를 한 md 로: seed 평균, 운영점 맞춤, 프레임 짝 부트스트랩 95% 구간 (덤프를 읽음) |
+| `scripts/defect_exp_queue.py` | 작업 목록(TSV)을 GPU 마다 순서대로 학습 → last·best 평가(덤프)까지 돌리는 실험 큐. 이어 가기·상태 표·멈추기 |
+
+### 결함 인스턴스 특징 군집도 (`scripts/defect_feature_cluster.py`, 2026-12-10, 2026-12-12 확장)
 
 검수 확정 라벨(ok 창)의 결함 인스턴스마다 모델의 neck 특징을 뽑아 클래스별 2차원 군집도(t-SNE·UMAP)를 그린다. 클래스가 모델 특징에서 얼마나 갈리는지 보는 분석용이다.
 
-| 하위 명령 | 하는 일 | 출력 (`--out`) |
+| 하위 명령 | 하는 일 | 출력 |
 |---|---|---|
-| `extract` | 인스턴스 → 모델 입력 크롭 → 헤드 직전 neck 특징(P3/P4/P5, 자국 마스크 가중 평균, 스케일별 L2 정규화) → 이어서 `embed` 까지 | `features.npz` + `embed` 출력 |
-| `embed` | `features.npz` → 표준화 → PCA(최대 50) → t-SNE·UMAP, seed·perplexity 만 바꿔 다시 그릴 때 | `embed.csv`(좌표 `tsne_x`·`tsne_y`·`umap_x`·`umap_y`), `metrics.csv`, `cluster_tsne.png`, `cluster_umap.png` |
-| `html` | 여러 모델의 `embed.csv` → 한 화면 비교 (모델 나란히, 버튼으로 t-SNE/UMAP 전환, 인터넷 없이 열림) | `cluster.html` |
+| `extract` | 인스턴스 → 모델 입력 크롭 → 헤드 직전 neck 특징(P3/P4/P5, 자국 마스크 가중 평균, 스케일별 L2 정규화) → 이어서 `embed` 까지 | `--out` 에 `features.npz` + `embed` 출력 |
+| `embed` | `features.npz` → 표준화 → PCA(최대 50) → t-SNE·UMAP, seed·perplexity·색 열만 바꿔 다시 그릴 때. `annotate` 로 붙인 열은 옮긴다 | `embed.csv`, `metrics.csv`, `cluster_tsne.png`, `cluster_umap.png` |
+| `annotate` | `embed.csv` 에 열 붙이기: `--meta CSV`(유형 등), `--split-yaml 학습.yaml`(train/val/unseen) | 그 run 의 `embed.csv` (제자리) |
+| `metrics` | `--subset 열=값` 마다 그 부분집합만으로 다시 센 수치 (이웃도 부분집합 안에서) | `metrics_<열>_<값>.csv` |
+| `html` | 여러 run 의 `embed.csv` → 한 화면 비교 (격자, 버튼으로 t-SNE/UMAP 전환, 색 열 선택, 인터넷 없이 열림) | `cluster.html` |
+| `summary` | 여러 run 의 `metrics*.csv` → 모델 × 클래스 표 (n·knn_same·knn_same_xobj·silhouette, 부분집합 표 포함) | md |
 
-- 입력 `--src`(여러 개): 검수 폴더. manifest 에 `status` 열이 있으면 그것, 없으면 `review_state.json` 으로 ok 창만 쓴다. 라벨은 `labels_reviewed/` 있으면 그것, 없으면 `labels/`.
-  `also_in` 으로 짝지은 같은 창(O·P)은 한쪽만(P 쪽이 ok 면 P). 세트는 stem 접두(O_/F_/P_).
-- 모델 `--model 이름=경로`: `.pt` 는 창 그림에서 학습 타일 규칙대로 640 크롭(전처리 층 포함, GPU). `.onnx` 는 `--raw` 원본 프레임에서 896 크롭 → 448 축소(현장 rov 방식, CPU)이고, 헤드 직전 텐서를 출력에 더한 사본을 `--work` 에 저장해 돌린다.
-- `metrics.csv`: 클래스별 PCA 공간 k=10 최근접 이웃 중 같은 클래스 비율(`knn_same`)과 기대값, t-SNE·UMAP 평면의 같은 값, 실루엣. `--overlay DIR` 은 크롭 위에 폴리곤을 겹친 확인 그림 12장.
+입력·모델
+
+- `--src [이름=]경로`(여러 개): 검수 폴더. manifest 에 `status` 열이 있으면 그것, 없으면 `review_state.json` 으로 ok 창만 쓴다. 라벨은 `labels_reviewed/` 있으면 그것, 없으면 `labels/`.
+  `also_in` 으로 짝지은 같은 창(O·P)은 한쪽만(P 쪽이 ok 면 P).
+  - 이름 없이 주면 출처(`src`) = 폴더 이름, 세트(`set`) = stem 첫 글자(O/F/P). `lab=경로` 처럼 이름을 주면 `src`·`set` 이 그 이름이 된다 (stem 이 O_/F_/P_ 가 아닌 lab·현장 수집 폴더용).
+  - `--any-status`: 판정과 관계없이 모든 창의 라벨 (검수 전 자동 라벨 폴더 — `review_state.json` 이 `{}` — 용). `--limit N`: 앞에서 N 개만 (시험용, 폴더 순 → stem 순 → 줄 순). 인스턴스가 t-SNE perplexity(기본 30) 이하면 perplexity 를 (n−1)/3 로 낮추고 알린다 (5개 미만은 멈춤).
+  - `features.npz`·`embed.csv` 에 `folder`(폴더 이름)·`frame`·`object_id`(manifest 에 있으면)를 같이 둔다.
+- 모델 `--model 이름=경로`: `.pt` 는 창 그림에서 학습 타일 규칙대로 640 크롭(전처리 층 포함, `--device` 로 GPU/cpu). `.onnx` 는 `--raw` 원본 프레임에서 896 크롭 → 448 축소(현장 rov 방식, CPU)이고, 헤드 직전 텐서를 출력에 더한 사본을 `--work` 에 저장해 돌린다.
+- `--src-scale 이름=S --raw 프레임폴더` (`.pt`): 그 출처의 창을 `images/<stem>.png`(0.714 배) 대신 원본 프레임의 x·y·w·h 를 `make_window_tiles.py --scale` 규칙(각 변 max(32, round(변·S/32)·32), INTER_AREA)으로 만든다.
+  고정식을 1.0 배로 학습한 모델(`fmix10`·`ffix10` 계열)에 F 인스턴스를 학습 배율로 넣을 때 (`--src M/op F=M/f --src-scale F=1.0`). 2026-12-12 `X/f10` 학습 타일 1,045장과 픽셀까지 같음을 확인.
+
+수치·열
+
+- `metrics.csv`: 클래스별 PCA 공간 k=10 최근접 이웃 중 같은 클래스 비율(`knn_same`)과 기대값, t-SNE·UMAP 평면의 같은 값, 실루엣,
+  같은 창·같은 물체(`object_id` 가 있을 때)의 인스턴스를 이웃에서 뺀 `knn_same_xobj` (같은 물체의 이웃 프레임이 끼워 주는 몫을 뺀 값).
+  같은 물체는 `object_id` 와 `object_name` 이 모두 같은 것이다 (현장 수집 옛 고정식의 짧은 일련번호 `object_id` 는 다른 날·다른 제품에 다시 쓰였다). `--overlay DIR` 은 크롭 위에 폴리곤을 겹친 확인 그림 12장.
+- `annotate --meta CSV --key folder stem line --cols 열…`: CSV 의 열을 `(folder, stem, line)` 으로 붙인다 (열쇠·열 이름이 다르면 `csv열=embed열`, `csv열=새이름`). 대응 안 되는 줄 수를 출력한다.
+  현장 수집 `field_collect_20261209/labels.csv` 의 `type subtype verdict cls_name type_conf` (에이전트 판독 유형)를 붙이는 용도.
+- `annotate --split-yaml 학습.yaml`: yaml 의 train/val/test 이미지 폴더 옆 `manifest.csv` 의 `window` 열로 인스턴스의 창이 train / val / unseen(그 밖, test 포함) 중 어디인지 `split` 열에 채운다.
+  학습 yaml 마다 값이 다르므로 run 마다 그 모델의 학습 yaml 로 붙인다. 예) `fmix.yaml`: 로봇 train 1,121 · val 278 · unseen 223, F train 137 · unseen 32, lab 전부 unseen.
+- `metrics --subset split=train split=unseen …`: 하나마다 `metrics_<열>_<값>.csv`. 값을 쉼표로 여럿 주면 그중 하나(`split=val,unseen`). PCA 공간은 전체로 맞춘 그대로, 좌표는 `embed.csv` 그대로이고 이웃·기대값·실루엣만 부분집합 안에서 센다.
+- `summary RUN… --out 표.md [--group-seeds]`: RUN 은 폴더 또는 `이름=폴더`. `--group-seeds` 는 이름이 `_s0_`/`_s1_` … 로만 다른 run 을 묶어 묶음마다 평균 줄을 붙인다.
+
+그림
+
+- PNG(`embed`): 왼쪽 = 라벨 클래스(색·모양), 오른쪽 = `--color 열`(기본 `set`) 색.
+- html: 판 = run 하나, 판 제목 = 폴더 이름(또는 `이름=폴더` 의 이름). `--cols N` 줄당 판 수(기본 run 수 = 한 줄, 판 수 제한 없음), `--color 열`(기본 `class` = 클래스 색·모양; `set`·`split`·`type` 등 `embed.csv` 의 어느 열이든 범주 색, 24색을 넘으면 나머지는 '기타'),
+  `--subset 열=값`(그 점만 그림, 좌표는 전체로 만든 그대로, 여러 개면 모두 맞는 점), `--title 문구`. 범례를 누르면 그 값을 모든 판에서 같이 숨긴다. 마우스 설명에 붙인 열 값이 나온다.
+  `embed --out 다른폴더` 처럼 `features.npz` 가 없는 폴더도 넣을 수 있다 (클래스 순서는 기본 목록, 부제의 입력 조건은 빠진다).
 - UMAP 은 `umap-learn` 이 필요하다 (`docs/install.md`).
 
 ```bash
-lim.sh -m 8 -- python scripts/defect_feature_cluster.py extract --src F/1_* F/2_* … --raw F_raw/images --model rov13=segment_model.onnx --work SCRATCH --out OUT/rov13
-lim.sh -m 8 -g 1 -- python scripts/defect_feature_cluster.py extract --src F/1_* F/2_* … --model p23=RUNS/cat4_y26s_640_fn_dice_p23_20261108/weights/best.pt --device 0 --out OUT/p23
+M=SL_defects/field_nd_review_20261207_merged_20261210   # 통합본 (op = 로봇 O·P, f = 고정식)
+lim.sh -m 8 -- python scripts/defect_feature_cluster.py extract --src $M/op $M/f --raw F_raw/images --model rov13=segment_model.onnx --work SCRATCH --out OUT/rov13
+lim.sh -m 8 -g 1 -- python scripts/defect_feature_cluster.py extract --src $M/op $M/f --model p23=RUNS/cat4_y26s_640_fn_dice_p23_20261108/weights/best.pt --device 0 --out OUT/p23
+lim.sh -m 8 -g 1 -- python scripts/defect_feature_cluster.py extract --src $M/op F=$M/f lab=SL_defects/review_fullwin_20261028_p23_20261106 \
+    --src-scale F=1.0 --raw F_raw/images --model raw_fmix10_s0=RUNS/cls5_y26s_640_raw_dice_fmix10_s0_20261211/weights/last.pt --device 0 --out OUT/raw_fmix10_s0
+lim.sh -m 8 -- python scripts/defect_feature_cluster.py extract --src FC/t1_robot_defect --any-status --limit 200 --model ... --device cpu --out OUT/fc_test
+python scripts/defect_feature_cluster.py annotate OUT/raw_fmix10_s0 --split-yaml SL_defects/fieldnd_exp_tile640_20261211/fmix10.yaml
+python scripts/defect_feature_cluster.py annotate OUT/fc_test --meta FC/labels.csv --cols type subtype verdict cls_name type_conf
+python scripts/defect_feature_cluster.py metrics OUT/raw_fmix10_s0 --subset split=train split=unseen
 python scripts/defect_feature_cluster.py embed OUT/p23 --seed 1 --out OUT/p23_seed1
 python scripts/defect_feature_cluster.py html OUT/rov13 OUT/p23 --out OUT/cluster.html
+python scripts/defect_feature_cluster.py html OUT/*_fmix* --cols 4 --color split --out OUT/split.html
+python scripts/defect_feature_cluster.py summary OUT/*_fmix* --group-seeds --out OUT/summary.md
 ```
 
-2026-12-10 `field_nd_review_20261207` 6개 폴더 1,791 인스턴스, rov 1.3 현장 ONNX · p23 → `SL_defects/analysis/feature_cluster_field_nd_20261210` (명령·수치는 그 폴더 `README.md`).
+2026-12-10 통합본 `field_nd_review_20261207_merged_20261210` 의 `op`·`f` 1,791 인스턴스(원본 검수 6개 폴더를 합친 것), rov 1.3 현장 ONNX · p23 → `SL_defects/analysis/feature_cluster_field_nd_20261210` (명령·수치는 그 폴더 `README.md`).
 
 ### 최종 검수 데이터셋으로 비교 모델 3종 일괄 학습 (`scripts/train_cat4_all.sh`, 2026-10-22)
 
@@ -689,6 +831,17 @@ python scripts/defect_models.py --export-unet OUT.onnx --weights RUNS/NAME/best.
 - `--pre` 는 run 폴더에 `yolo26{size}-seg-fn.yaml`·`…-fn-init.pt` 를 만든 뒤 그 .pt 로 학습한다 (yaml 로 만든 모델로 `train()` 하면 trainer 가 다시 만들어 이식 가중치가 사라진다).
   학습된 .pt 를 열 때는 `from scripts.defect_models import register_ultralytics; register_ultralytics()` 를 먼저 호출한다 (yaml 의 `FringeNormalizeLayer`).
 - 2026-10-22 `SL_defects/runs/cat4_{y26s_448,y26s_896,unet_448}_fn_20261022` 를 `defects_4cat_20261022.yaml` 로 시작했다 (구성은 `SL_defects/README.md`).
+- 층 종류 `--pre-layer {fn,fn2,zn}` (`--pre` 와 함께, 2026-12-11). 층 파일 이름은 `yolo26<size>-seg-<층>.yaml`·`yolo26<size>-seg-<층>-init.pt` 가 된다.
+
+  | 층 | 클래스 | 내용 | `--pre-out` |
+  |---|---|---|---|
+  | `fn` (기본) | `FringeNormalize` | 지금까지의 v5 층 | `bgr`(기본)·`gray`·`rgb` |
+  | `fn2` | `FringeNormalize2` | 줄무늬 방향 선형 연산의 회전 방향(부호)을 고친 판. 화소 좌표로 돌리고, 대각선 크기 캔버스에서 계산해 모서리가 잘리지 않는다 | `bgr`(기본)·`gray`·`rgb` |
+  | `zn` | `ZNormalize` | 국소 z 정규화만 (회전·top-hat/black-hat 없음). 출력 (z+3)/6 3채널 | `z3` 만 |
+
+  - `--pre` 없이 `--pre-layer`·`--pre-out` 을 주면 인자 오류로 멈춘다. 층에 맞지 않는 `--pre-out`(예: zn 에 bgr)도 인자 오류다.
+  - **fn2 는 동적 H×W ONNX 내보내기가 안 된다** (캔버스 크기를 정수로 굳힘). fn2 의 ONNX·TensorRT 동작은 검증하지 않았다.
+- `--seed N`(기본 0): ultralytics train 의 seed. 층이 있는 run(`--pre`)은 init.pt 를 만들 때 새로 생기는 헤드의 초기값도 이 seed 로 고정한다.
 
 ### 결함 패치 학습·평가 (`scripts/train_defects.py`, `scripts/eval_defects.py`, 2026-10-19)
 
@@ -726,6 +879,19 @@ conf 0.05\~0.95 스윕(0.05 간격) + 운영 임계 행을 CSV 로 낸다 (`full
 - 뺀 수는 모델마다 로그 한 줄로 남는다: `not_defect 제외: 정답 N개 (id …) · 검출 M개 (id …, conf ≥ 0.3 는 K개)`.
 - `--keep-not-defect` 를 주면 빼지 않고 일반 클래스로 평가한다 (not_defect 자체의 AP 를 볼 때).
 - `defect_eval.sh` 는 이 두 옵션을 넘기지 않는다. `.onnx` 5클래스 모델이나 `--keep-not-defect` 평가는 `eval_defects.py` 를 직접 돌린다.
+
+**프레임·인스턴스 덤프** (2026-12-11): 임계값을 나중에 바꿔 다시 세거나 프레임 짝 부트스트랩을 하려고 남기는 CSV. `defect_exp_summary.py` 가 읽고, `defect_eval.sh --dump` 가 이 두 옵션을 붙인다.
+
+| 옵션 | 한 줄 단위 | 주요 열 |
+|---|---|---|
+| `--dump-frames OUT.csv` | 프레임 (모델이 여럿이면 `model` 열로 구분) | `has_defect`(not_defect 를 뺀 정답 유무), `n_gt_<클래스>`, `max_conf`(결함 검출 최고 conf, conf ≥ 0.001 전부, not_defect 제외), `max_conf_<클래스>`, `n_det_03`, `max_conf_nd`·`n_nd_03` |
+| `--dump-insts OUT.csv` | 정답 인스턴스 (not_defect 제외) | `cls`, `area_px`, `matched_conf`(같은 클래스 매칭), `matched_conf_any`(클래스 무관 매칭), `nd_conf`(겹친 not_defect 검출) |
+
+- conf t 의 프레임 미검 = `has_defect=1` 이고 `max_conf < t`, 과검 = `has_defect=0` 이고 `max_conf ≥ t`. `--rates` 의 frame·ALL 행과 모든 conf 에서 건수가 같다.
+- 인스턴스는 `matched_conf ≥ t` 면 conf t 에서 tp 다 (`--csv` 의 클래스별 tp 와 같다).
+- 1클래스 test(정답이 `defect` 하나, 예: 옛 고정식 사람 라벨)를 여러 클래스 모델로 `--agnostic` 없이 돌리면 클래스 일치 값(`max_conf_defect`, `matched_conf`, `--csv` 의 클래스·ALL 행)은 뜻이 없다. `max_conf`·`has_defect`·`matched_conf_any` 만 쓴다.
+
+학습 옵션 `--seed`·`--pre-layer`·`--pre-out` 은 위 "4범주 결함 학습 — 전처리 층 포함" 절에 있다.
 
 ```bash
 CUDA_DEVICE_ORDER=PCI_BUS_ID python scripts/eval_defects.py ~/jhw/data/SL_defects/test_fixed_20251222_20251224_patch896 \
