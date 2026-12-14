@@ -3,7 +3,7 @@
 
   python scripts/defect_exp_summary.py --config "fn=fn_s0,fn_s1" --config "raw=raw_s0,raw_s1" --ref "p23=p23_20261211" \\
       --baseline fn --tests newtest fieldtest [--runs RUNS] [--over 0.05 fieldtest=0.5] [--match-miss-to TAG] \\
-      [--agnostic-tests 이름 …] [--boot 2000] [--boot-seed 0] [--step 0.01] --out FILE.md
+      [--agnostic-tests 이름 …] [--boot 10000] [--boot-seed 0] [--step 0.01] --out FILE.md
 
 입력: defect_eval.sh 가 RUNS 에 남긴 파일 (TAG 마다, test 마다)
   frames_<t>_<TAG>.csv, insts_<t>_<TAG>.csv   defect_eval.sh --dump (eval_defects.py --dump-frames/--dump-insts). 있으면 모든 표·부트스트랩.
@@ -14,11 +14,14 @@
   --baseline 이름          부트스트랩 Δ 와 운영점 (b) 의 기준 (--config 나 --ref 이름).
   --match-miss-to TAG      운영점 (b) 의 목표 미검 건수를 이 TAG 의 conf C 미검 건수로 (기본: baseline 의 conf C 미검 건수, seed 평균).
   --over X [test=X …]      운영점 (a) 의 과검 상한 (기본 0.05). test=X 로 test 별 값.
-  --agnostic-tests         1클래스 test (클래스별 표 생략).
+  --agnostic-tests         클래스별 표를 생략할 test. 정답 클래스가 defect 하나인 1클래스 test(옛 고정식 사람 라벨 등)는 주지 않아도
+                           자동으로 생략한다 (그런 test 의 클래스 일치 값 = 모델 0번 클래스만 본 값이라 뜻이 없음).
 
 프레임 미검·과검은 rates_agn 의 level=frame·class=ALL 행과 같다 (덤프의 has_defect·max_conf 로 다시 센 것; eval_defects.py 설명).
 부트스트랩: test 의 프레임을 복원추출해 같은 표본으로 모든 모델을 다시 세고 (짝), "구성 − baseline" 의 seed 평균 지표 차이의
 백분위 95% 구간을 낸다. 운영점 conf 도 표본마다 다시 고른다 (b 의 목표 건수도 표본의 baseline 에서 다시 셈).
+baseline 과 덤프·프레임 목록이 같은 구성만 넣고, 덤프가 없거나 프레임이 다른 구성은 그 행만 '-' (아래에 이름과 이유).
+운영점 지표는 계단식이라 횟수가 적으면 구간 끝이 난수에 따라 흔들린다 (fieldtest 2,000회에서 ±0.01~0.02) → 기본 10,000회.
 """
 import argparse
 import csv
@@ -68,6 +71,14 @@ class Tag:
         if os.path.exists(lp):
             m = re.search(r'검출 (\d+)개 \(id \[[^\]]*\], conf ≥ [\d.]+ 는 (\d+)개\)', open(lp, encoding='utf-8').read())
             self.log_nd = (int(m.group(1)), int(m.group(2))) if m else (0, 0)
+        # 정답 클래스 이름 (1클래스 test 자동 판정용): 덤프 헤더 → eval CSV → insts 순
+        self.gt_classes = None
+        if fr:
+            self.gt_classes = {k[5:] for k in fr[0] if k.startswith('n_gt_') and k != 'n_gt_nd'}
+        elif self.ev:
+            self.gt_classes = {r['class'] for r in self.ev if r['class'] != 'ALL'}
+        elif self.ins:
+            self.gt_classes = {r['cls'] for r in self.ins}
         self.frames = None
         if fr:
             self.frames = [r['frame'] for r in fr]
@@ -190,7 +201,7 @@ def main():
     ap.add_argument('--match-miss-to', default=None)
     ap.add_argument('--conf', type=float, default=0.3)
     ap.add_argument('--step', type=float, default=0.01, help='운영점 conf 격자 간격 (덤프가 있을 때)')
-    ap.add_argument('--boot', type=int, default=2000)
+    ap.add_argument('--boot', type=int, default=10000)
     ap.add_argument('--boot-seed', type=int, default=0)
     ap.add_argument('--out', required=True)
     a = ap.parse_args()
@@ -216,16 +227,16 @@ def main():
          f'- 프레임 미검 = 결함 프레임 중 conf ≥ t 결함 검출 0건, 과검 = 무결함 프레임 중 검출 ≥ 1건 (not_defect 검출 제외, 종류 무관 = rates_agn frame·ALL). [건수/분모]',
          f'- 운영점 (a) = 과검 ≤ X 가 되는 가장 낮은 conf 의 미검, (b) = 미검 건수 ≤ 기준({a.match_miss_to or a.baseline} conf {a.conf} 미검 건수)인 가장 높은 conf 의 과검 (= 실결함 유지 수 맞춤). conf 격자 {a.step}, ‡ = 덤프 없어 0.05 격자, † = 조건을 못 맞춰 격자 끝값.',
          f'- seed 묶음 값 = seed 별 값의 평균, (괄호) = seed 별 값. 재현율 = 정답 인스턴스 중 conf ≥ {a.conf} 검출과 IoU ≥ 0.5 로 짝 지어진 비율 (종류 무관 = 클래스 무시 매칭).',
-         f'- Δ = 구성 − {a.baseline} (seed 평균끼리), 95% 구간 = 프레임 짝 부트스트랩 {a.boot}회 (seed {a.boot_seed}) 백분위, * = 구간이 0 을 벗어남.',
+         f'- Δ = 구성 − {a.baseline} (seed 평균끼리), 95% 구간 = 프레임 짝 부트스트랩 {a.boot}회 (seed {a.boot_seed}) 백분위, * = 구간이 0 을 벗어남. 운영점 (a)·(b) 구간 끝은 계단식 값이라 난수 오차가 있다 (횟수가 적을수록 큼).',
          f'- 작성 {dt.date.today().isoformat()} · RUNS `{runs}` · 구성: ' + '; '.join(f'{n} = {",".join(t)}' for n, t, _ in groups), '']
 
     for t in a.tests:
-        agn = t in a.agnostic_tests
         xo = over_x.get(t, over_x['*'])
         T = {g: [Tag(runs, t, tag, a.conf, grid) for tag in tags] for g, tags, _ in groups}
         all_tags = [x for g in gnames for x in T[g]]
-        dumped = all(x.frames for x in all_tags)
-        same = dumped and all(x.frames == all_tags[0].frames for x in all_tags)
+        # 1클래스 test (정답 클래스가 defect 하나): 클래스 일치 값은 모델 0번 클래스만 본 값이라 뜻이 없다 → 자동으로 클래스별 표 생략
+        one_cls = any(x.gt_classes == {'defect'} for x in all_tags)
+        agn = t in a.agnostic_tests or one_cls
         # 운영점 (b) 목표 건수
         if a.match_miss_to:
             mt = Tag(runs, t, a.match_miss_to, a.conf, grid)
@@ -237,8 +248,11 @@ def main():
             sys.exit(f'{t}: 운영점 (b) 기준 TAG 의 conf {a.conf} 미검 건수가 없다')
         target = float(np.mean([c[0] for c in tc]))
         L += [f'## {TEST_NAMES.get(t, t)}', '']
-        c0 = next(c for c in (x.at_conf() for x in all_tags) if c)
-        L += [f'결함 프레임 {c0[1]} · 무결함 프레임 {c0[3]} · 운영점 (a) 과검 상한 {xo} · (b) 목표 미검 건수 {nfmt(target)}', '']
+        c0 = next((c for c in (x.at_conf() for x in all_tags) if c), None)
+        L += [(f'결함 프레임 {c0[1]} · 무결함 프레임 {c0[3]} · ' if c0 else '')
+              + f'운영점 (a) 과검 상한 {xo} · (b) 목표 미검 건수 {nfmt(target)}'
+              + (' · 1클래스 test (정답 클래스 defect 하나) — 클래스별 칸 생략, 종류 무관 값만' if one_cls
+                 else ' · --agnostic-tests — 클래스별 칸 생략' if agn else ''), '']
 
         # 표본 하나(전체)에서의 값 → seed 별
         W1 = None
@@ -293,32 +307,40 @@ def main():
                    [[g] + [cell([v[k] for v in nds[g]], fmt=nfmt) for k in range(5)] for g in gnames]) + ['']
 
         L += [f'### 짝 부트스트랩 Δ (구성 − {a.baseline})', '']
-        if not same:
-            why = '덤프(frames_)가 없는 TAG 가 있다' if not dumped else 'TAG 마다 프레임 목록이 다르다'
-            L += [f'- 생략: {why}.', '']
+        # baseline 과 덤프·프레임 목록이 같은 구성만 넣고, 나머지는 이름만 '생략' 으로 적는다
+        bt = T[a.baseline]
+        ref = bt[0].frames if bt and bt[0].frames else None
+        def why_not(tags):
+            if not all(x.frames for x in tags):
+                return '덤프(frames_) 없음'
+            return '' if all(x.frames == ref for x in tags) else '프레임 목록이 baseline 과 다름'
+        if ref is None or why_not(bt):
+            L += [f'- 생략: baseline {a.baseline} 의 {why_not(bt) if ref else "덤프(frames_) 없음"}.', '']
             continue
-        n = len(all_tags[0].idx)
+        skip = {g: why_not(T[g]) for g in gnames if g != a.baseline}
+        ok_g = [g for g in gnames if g != a.baseline and not skip[g]]
+        n = len(ref)
         rng = np.random.default_rng(a.boot_seed)
         W = np.zeros((a.boot, n))
         for b in range(a.boot):
             W[b] = np.bincount(rng.integers(0, n, n), minlength=n)
         Wall = np.vstack([np.ones((1, n)), W])               # 0 행 = 전체 표본 (점 추정)
-        cnt = {id(x): grid_counts(x, Wall, G) for x in all_tags}
+        cnt = {id(x): grid_counts(x, Wall, G) for g in [a.baseline] + ok_g for x in T[g]}
         gi = int(np.flatnonzero(np.isclose(grid, a.conf))[0])
-        mt_tags = target_tags if not a.match_miss_to or (mt.frames and mt.frames == all_tags[0].frames) else None
-        if mt_tags is None:
-            L += [f'- 생략: --match-miss-to {a.match_miss_to} 의 덤프가 없거나 프레임이 다르다.', '']
-            continue
-        for x in mt_tags:
-            if id(x) not in cnt:
-                cnt[id(x)] = grid_counts(x, Wall, G)
-        tgt_b = np.mean([cnt[id(x)][0][:, gi] for x in mt_tags], 0)   # 표본마다 목표 미검 건수
+        # (b) 의 목표 건수: 표본마다 기준 TAG 에서 다시 센다. --match-miss-to 의 덤프가 없거나 프레임이 다르면 (b) 열만 '-'
+        mt_ok = not a.match_miss_to or (mt.frames and mt.frames == ref)
+        tgt_b = None
+        if mt_ok:
+            for x in target_tags:
+                if id(x) not in cnt:
+                    cnt[id(x)] = grid_counts(x, Wall, G)
+            tgt_b = np.mean([cnt[id(x)][0][:, gi] for x in target_tags], 0)   # 표본마다 목표 미검 건수
 
         def metrics(g):
             vals = []
             for x in T[g]:
                 mi, ov, npos, nneg = cnt[id(x)]
-                (av, _, _), (bv, _, _) = op_points(mi, ov, npos, nneg, xo, tgt_b, grid)
+                (av, _, _), (bv, _, _) = op_points(mi, ov, npos, nneg, xo, tgt_b if mt_ok else 0, grid)
                 vals.append(np.stack([mi[:, gi] / np.maximum(npos, 1), ov[:, gi] / np.maximum(nneg, 1), av, bv]))
             return np.mean(vals, 0)                          # (4, B+1)
 
@@ -327,15 +349,24 @@ def main():
         for g in gnames:
             if g == a.baseline:
                 continue
+            if skip[g]:
+                rows.append([g] + ['-'] * 4)
+                continue
             d = metrics(g) - base
             cells = []
             for k in range(4):
+                if k == 3 and not mt_ok:
+                    cells.append('-'); continue
                 lo, hi = np.percentile(d[k, 1:], [2.5, 97.5])
                 star = ' *' if lo > 0 or hi < 0 else ''
                 cells.append(f'{d[k, 0]:+.3f} [{lo:+.3f}, {hi:+.3f}]{star}')
             rows.append([g] + cells)
         L += table(['구성', f'미검 @{a.conf}', f'과검 @{a.conf}', f'(a) 미검 @과검≤{xo}', '(b) 과검 @실결함 유지'], rows)
-        L += ['', f'- 표본 프레임 {n}, 부트스트랩 {a.boot}회. 운영점은 표본마다 다시 고른 conf 의 값.', '']
+        L += ['', f'- 표본 프레임 {n}, 부트스트랩 {a.boot}회. 운영점은 표본마다 다시 고른 conf 의 값.']
+        L += [f'- 생략: {g} ({w})' for g, w in skip.items() if w]
+        if not mt_ok:
+            L += [f'- (b) 생략: --match-miss-to {a.match_miss_to} 의 덤프가 없거나 프레임이 baseline 과 다르다.']
+        L += ['']
 
     os.makedirs(os.path.dirname(os.path.abspath(a.out)), exist_ok=True)
     with open(a.out, 'w', encoding='utf-8') as f:
