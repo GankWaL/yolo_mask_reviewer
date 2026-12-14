@@ -12,7 +12,7 @@
 2026-11-12: `--cls-loss {bce,focal,ce}` cls(신뢰도) 손실 교체 (scripts/defect_losses.py) — focal = BCE×|t−σ|^γ(`--focal-gamma`), ce = 배경 클래스를 덧붙인 softmax CE.
 전처리 층: `--pre` 없이 = raw(층 없음). `--pre --pre-layer fn|fn2|zn` — fn = FringeNormalize(v5, 기본), fn2 = 회전을 고친 판(FringeNormalize2),
 zn = z 정규화만(ZNormalize). 층 yaml·이식 가중치는 RUNS/<name>/yolo26<size>-seg-<층>.yaml, -<층>-init.pt.
-`--seed N`(기본 0) 은 ultralytics train 의 seed (deterministic 은 ultralytics 기본 True).
+`--seed N`(기본 0) 은 ultralytics train 의 seed (deterministic 은 ultralytics 기본 True). --pre 면 init.pt 의 새 헤드 초기값도 이 seed 로 고정한다.
 """
 import argparse
 import datetime as dt
@@ -51,6 +51,8 @@ def main():
     a = ap.parse_args()
     if not a.pre and (a.pre_layer or a.pre_out):
         ap.error('--pre-layer·--pre-out 은 --pre 와 함께 쓴다')
+    if a.pre_out and a.pre_out not in (('z3',) if a.pre_layer == 'zn' else ('bgr', 'gray', 'rgb')):
+        ap.error(f'--pre-out {a.pre_out}: zn 은 z3 만, fn·fn2 는 bgr·gray·rgb')
 
     from ultralytics import YOLO
     if a.pre:
@@ -64,6 +66,9 @@ def main():
         os.makedirs(os.path.join(a.runs, a.name), exist_ok=True)
         pre_yaml = os.path.join(a.runs, a.name, f'yolo26{a.pre_size}-seg-{tag}.yaml')
         pre_pt = os.path.join(a.runs, a.name, f'yolo26{a.pre_size}-seg-{tag}-init.pt')
+        # 이식되지 않는 헤드(nc 다른 층)의 초기값이 init.pt 에 그대로 실린다 — ultralytics 의 seed 설정보다 먼저 만들므로 여기서 고정
+        from ultralytics.utils.torch_utils import init_seeds
+        init_seeds(a.seed)
         make_yolo_with_preprocess(pre_yaml, size=a.pre_size, nc=nc, pre_out=a.pre_out or out_default, pretrained=a.base, save_pt=pre_pt,
                                   layer=layer)
         a.base = pre_pt

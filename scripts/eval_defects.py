@@ -38,6 +38,9 @@ defect 로 합치지 않는다. 그래서 5클래스 모델·test 도 4범주 �
                        conf t 에서 이 인스턴스가 tp ⇔ matched_conf ≥ t (--csv 의 클래스별 tp 와 같다).
       matched_conf_any 클래스 무관 매칭(--agnostic 과 같은 규칙)에서 짝이 된 검출의 conf (--agnostic 실행의 tp 와 같다).
       nd_conf          이 인스턴스와 IoU ≥ 0.5 인 not_defect 검출의 최고 conf (실결함을 not_defect 로 낸 것), 없으면 0.
+  1클래스 test(정답 클래스가 defect 하나, 예: 옛 고정식 사람 라벨)를 여러 클래스 모델로 --agnostic 없이 돌리면 클래스 일치 값
+  (max_conf_defect, matched_conf, --csv 의 클래스·ALL 행)은 모델 0번 클래스 검출만 본 값이라 뜻이 없다. max_conf·has_defect(프레임 미검·과검)와
+  matched_conf_any 만 쓴다 (defect_exp_summary.py 는 이런 test 를 자동으로 종류 무관 값만 낸다).
 """
 import argparse
 import csv
