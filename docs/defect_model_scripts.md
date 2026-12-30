@@ -90,9 +90,22 @@ scripts/defect_train.sh DATA.yaml my_s1_20261211 -- --seed 1
 scripts/defect_train.sh DATA.yaml my_fn2_20261211 -- --pre-layer fn2
 # 층 없이(raw), 마지막 epoch(last.pt)로 평가 → 평가 TAG my_raw_20261211_last
 scripts/defect_train.sh DATA.yaml my_raw_20261211 --no-pre --eval-weights last
+# 증류 (2026-12-16): 같은 데이터로 먼저 학습한 큰 YOLO(교사 .pt)의 넥 특징을 따라 배운다 — ultralytics 내장 증류, dis 기본 6
+scripts/defect_train.sh DATA.yaml my_kdm_20261216 --no-pre -- --distill RUNS/<m 교사 run>/weights/last.pt
+# 파운데이션 교사(timm, 예: DINOv3 ConvNeXt-T)의 특징을 따라 배운다 — scripts/defect_distill.py, dis 기본 2
+scripts/defect_train.sh DATA.yaml my_kddino_20261216 --no-pre -- --distill timm:convnext_tiny.dinov3_lvd1689m
 ```
 
 - 층 종류(`--pre-layer`)·출력(`--pre-out`)의 뜻과 제약(fn2 는 동적 H×W ONNX 내보내기가 안 되고 ONNX·TensorRT 미검증, zn 은 `--pre-out z3` 만)은 `docs/manual.md` 의 "4범주 결함 학습 — 전처리 층 포함" 절.
+
+- `--distill`·`--dis` (2026-12-16): 학습 때만 교사를 붙이고 배포 학생(yolo26s-seg) 구조·ONNX 출력은 그대로다. 저장되는 last.pt·best.pt 는 학생만 담는다(정상 종료 때 ultralytics 가 정리).
+  - 교사가 `.pt` 면 ultralytics 내장 증류다. 학생 넥 P3·P4·P5(Segment 헤드 입력 층 16·19·22)를 1×1 프로젝터로 교사 채널에 맞추고, 교사 점수(클래스 최대 sigmoid)로 가중한 L2 로 맞춘다.
+    교사는 같은 층 번호의 YOLO(yolo26 n\~x)여야 하고, 우리 데이터(같은 nc)로 먼저 학습해야 점수 가중이 뜻을 가진다. 박스·클래스 로짓·마스크 계수·proto 는 직접 맞추지 않는다.
+  - 교사가 `timm:<모델>` 이면 `scripts/defect_distill.py` 의 FoundationDistillationModel 이다. 교사 stage 1·2·3(stride 8·16·32) 특징과 학생 넥을 위치별 (1 − 코사인)으로 맞추고,
+    GT 상자(한 칸 넓힘) 안 칸 평균과 밖 칸 평균을 반씩 더한다. 입력은 ImageNet 정규화. `python scripts/defect_distill.py --teacher 이름` 으로 교사 특징 모양을 볼 수 있다.
+  - 비용(학습 PC, batch 16, 640): GPU1 기준 학습 속도가 DINOv3 교사 약 1.36배 느림, yolo26x 교사 약 1.7배 느림. results.csv 에 `train/dis_loss` 열이 붙는다(검증 dis_loss 는 0).
+  - AMP 초기 약 13 스텝은 GradScaler 가 건너뛰므로 1 epoch·작은 fraction 스모크로는 증류 효과를 볼 수 없다.
+  - 결과(2026-12-17, SL_defects `docs/defect_model_comparison_distill_20261217.md`): 5클래스 raw_mix10lab 에서 m 교사·DINOv3 교사 모두 lab test 효과 없음(m 교사는 해로움). 기준 모델 유지.
 
 - `--cls-loss` (scripts/defect_losses.py): yolo26 은 objectness 가 없고 conf = 클래스 로짓 sigmoid 다. 원본 cls 손실은 요소별 BCE(정답값 = TAL 정렬 점수, 0\~1)이고
   옵션은 그 요소별 함수만 바꾼다 — cls-pw 가중·정규화·one2many/one2one 두 분기에 그대로 적용되고 모델 구조·ONNX·추론(sigmoid)은 같다.
@@ -439,7 +452,7 @@ python scripts/defect_exp_queue.py --stop   --state STATE.json      # 지금 멈
 - 상태 값: 대기 / 학습 / 평가 / 완료 / 실패 / 중단 / 건너뜀(평가만 목록의 가중치가 아직 없음 — 다시 띄우면 다시 본다).
 
 **큐가 도는 동안 `scripts/` 의 학습·평가 스크립트와 `lim.sh` 를 고치지 않는다.** bash 는 실행 중에 파일을 읽고, 파이썬은 작업마다 새로 읽기 때문이다.
-실행기는 작업을 가져갈 때마다 `train_defects.py`·`defect_train.sh`·`defect_eval.sh`·`eval_defects.py`·`defect_models.py`·`preprocess_torch.py`·`defect_losses.py`·`defect_exp_queue.py`·`lim.sh` 의 md5 를 시작 때와 비교해,
+실행기는 작업을 가져갈 때마다 `train_defects.py`·`defect_train.sh`·`defect_eval.sh`·`eval_defects.py`·`defect_models.py`·`preprocess_torch.py`·`defect_losses.py`·`defect_distill.py`·`defect_exp_queue.py`·`lim.sh` 의 md5 를 시작 때와 비교해,
 바뀌었으면 새 작업을 받지 않고 지금 작업만 끝낸 뒤 멈춘다 (`--status` 에 표시). 고쳐야 하면 `--drain` 으로 지금 작업을 끝낸 뒤 고치고 다시 띄운다.
 
 띄우기 (진행 로그는 `queue.out`, 작업 로그는 `RUNS/<name>.log`):

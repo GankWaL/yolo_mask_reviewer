@@ -13,6 +13,9 @@
 전처리 층: `--pre` 없이 = raw(층 없음). `--pre --pre-layer fn|fn2|zn` — fn = FringeNormalize(v5, 기본), fn2 = 회전을 고친 판(FringeNormalize2),
 zn = z 정규화만(ZNormalize). 층 yaml·이식 가중치는 RUNS/<name>/yolo26<size>-seg-<층>.yaml, -<층>-init.pt.
 `--seed N`(기본 0) 은 ultralytics train 의 seed (deterministic 은 ultralytics 기본 True). --pre 면 init.pt 의 새 헤드 초기값도 이 seed 로 고정한다.
+2026-12-16: 증류 `--distill 교사` — 교사.pt(같은 구조의 YOLO, 예: 같은 데이터로 학습한 yolo26m-seg)면 ultralytics 내장 증류(넥 P3·P4·P5 특징,
+교사 점수 가중 L2), `timm:<모델>`(예: timm:convnext_tiny.dinov3_lvd1689m)이면 파운데이션 교사 특징 증류(scripts/defect_distill.py, 코사인).
+`--dis W` 증류 손실 가중 (기본: YOLO 교사 6 = ultralytics 기본값, timm 교사 2). 학생 구조·저장 가중치는 그대로다.
 """
 import argparse
 import datetime as dt
@@ -47,6 +50,8 @@ def main():
     ap.add_argument('--mask-ratio', type=int, default=4, help='GT 마스크 축소 비율 (ultralytics mask_ratio; 2 면 896 입력에서 448² 마스크)')
     ap.add_argument('--fraction', type=float, default=1.0, help='학습 데이터 비율 (연기 테스트용)')
     ap.add_argument('--seed', type=int, default=0, help='ultralytics train seed')
+    ap.add_argument('--distill', default=None, help='증류 교사: YOLO .pt (내장 증류) 또는 timm:<모델 이름> (파운데이션 특징 증류)')
+    ap.add_argument('--dis', type=float, default=None, help='증류 손실 가중 (기본 YOLO 교사 6, timm 교사 2)')
     ap.add_argument('--resume', action='store_true')
     a = ap.parse_args()
     if not a.pre and (a.pre_layer or a.pre_out):
@@ -78,6 +83,20 @@ def main():
         from defect_losses import install_dice_seg_loss
         install_dice_seg_loss(a.dice, cls_loss=a.cls_loss, focal_gamma=a.focal_gamma)
         print(f'seg loss: BCE + Dice×{a.dice}, cls loss: {a.cls_loss}' + (f' γ={a.focal_gamma}' if a.cls_loss == 'focal' else ''))
+    kd = {}
+    if a.distill:
+        if a.distill.startswith('timm:'):
+            import sys
+            sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+            from defect_distill import install_foundation_distill
+            install_foundation_distill()
+            dis = 2.0 if a.dis is None else a.dis
+        else:
+            if not os.path.isfile(a.distill):
+                ap.error(f'--distill 교사 파일 없음: {a.distill}')
+            dis = 6.0 if a.dis is None else a.dis
+        kd = dict(distill_model=a.distill, dis=dis)
+        print(f'distill: teacher={a.distill} dis={dis}')
     if a.resume:
         YOLO(os.path.join(a.runs, a.name, 'weights', 'last.pt')).train(resume=True)
         return
@@ -90,7 +109,7 @@ def main():
         hsv_h=0.03, hsv_s=0.8, hsv_v=0.6, degrees=10.0, translate=0.15, scale=0.7, copy_paste=0.1, bgr=0.05,
         amp=not a.no_amp,
         cls_pw=a.cls_pw, mask_ratio=a.mask_ratio, fraction=a.fraction, seed=a.seed,
-        plots=True, verbose=True,
+        plots=True, verbose=True, **kd,
     )
 
 
