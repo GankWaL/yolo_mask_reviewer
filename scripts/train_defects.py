@@ -16,6 +16,8 @@ zn = z 정규화만(ZNormalize). 층 yaml·이식 가중치는 RUNS/<name>/yolo2
 2026-12-16: 증류 `--distill 교사` — 교사.pt(같은 구조의 YOLO, 예: 같은 데이터로 학습한 yolo26m-seg)면 ultralytics 내장 증류(넥 P3·P4·P5 특징,
 교사 점수 가중 L2), `timm:<모델>`(예: timm:convnext_tiny.dinov3_lvd1689m)이면 파운데이션 교사 특징 증류(scripts/defect_distill.py, 코사인).
 `--dis W` 증류 손실 가중 (기본: YOLO 교사 6 = ultralytics 기본값, timm 교사 2). 학생 구조·저장 가중치는 그대로다.
+2026-12-29: 학습 중 val 의 마스크 채점을 입력 해상도로 (`--val-mask native`, 기본; scripts/defect_val.py). 예전 방식(1/4 해상도)은 `--val-mask proto`.
+작은 spot 이 1/4 해상도에서 뭉개져 (M) 지표와 best.pt 선택이 왜곡됐다. 옛 run 의 (M) 지표와는 비교하지 않는다.
 """
 import argparse
 import datetime as dt
@@ -52,6 +54,8 @@ def main():
     ap.add_argument('--seed', type=int, default=0, help='ultralytics train seed')
     ap.add_argument('--distill', default=None, help='증류 교사: YOLO .pt (내장 증류) 또는 timm:<모델 이름> (파운데이션 특징 증류)')
     ap.add_argument('--dis', type=float, default=None, help='증류 손실 가중 (기본 YOLO 교사 6, timm 교사 2)')
+    ap.add_argument('--val-mask', choices=('native', 'proto'), default=None,
+                    help='학습 중 val 의 마스크 채점 해상도: native(입력 해상도, 기본) / proto(ultralytics 원본, 1/4). --resume 은 처음 방식을 따른다')
     ap.add_argument('--resume', action='store_true')
     a = ap.parse_args()
     if not a.pre and (a.pre_layer or a.pre_out):
@@ -97,10 +101,26 @@ def main():
             dis = 6.0 if a.dis is None else a.dis
         kd = dict(distill_model=a.distill, dis=dis)
         print(f'distill: teacher={a.distill} dis={dis}')
+    # val 마스크 채점 해상도. 이어 갈 때는 처음 방식을 유지한다 (한 run 안에서 섞이면 best.pt 선택이 틀어진다; 기록이 없는 옛 run 은 proto)
+    mark = os.path.join(a.runs, a.name, 'val_mask.txt')
+    first = (open(mark).read().strip() if os.path.isfile(mark) else 'proto') if a.resume else 'native'
+    val_mask = a.val_mask or first
+    if val_mask == 'native':
+        import sys
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+        from defect_val import install_native_mask_val
+        install_native_mask_val()
+    print(f'val mask: {val_mask}')
+
+    def write_mark(trainer):
+        (trainer.save_dir / 'val_mask.txt').write_text(val_mask + '\n')
+
+    model = YOLO(os.path.join(a.runs, a.name, 'weights', 'last.pt') if a.resume else a.base)
+    model.add_callback('on_pretrain_routine_end', write_mark)
     if a.resume:
-        YOLO(os.path.join(a.runs, a.name, 'weights', 'last.pt')).train(resume=True)
+        model.train(resume=True)
         return
-    YOLO(a.base).train(
+    model.train(
         data=a.data, epochs=a.epochs, imgsz=a.imgsz, batch=a.batch, device=a.device, workers=a.workers,
         project=a.runs, name=a.name, exist_ok=a.pre,
         optimizer=a.optimizer, lr0=a.lr0, cos_lr=True, warmup_epochs=1.0, warmup_bias_lr=0.0, patience=a.patience,

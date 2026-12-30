@@ -72,6 +72,7 @@ scripts/defect_train.sh DATA_YAML NAME [--device 0] [--imgsz 640] [--no-eval] [-
 | 손실 | `--dice 1.0`(마스크 BCE + Dice), `--cls-pw 0.5`(드문 종류 가중), `--mask-ratio 2`. cls(신뢰도) 손실은 BCE(`--cls-loss bce`, 기본) |
 | 학습 | `--batch 16 --epochs 100 --patience 20`, AdamW lr0 0.001 cosine (train_defects 기본) |
 | 증강 | train_defects 기본: mosaic 0, fliplr·flipud 0.5, hsv 0.03/0.8/0.6, 회전 ±10°, 이동 0.15, scale 0.7, copy_paste 0.1, bgr 0.05 + albumentations |
+| val 채점 | `--val-mask native`(기본): 학습 중 val 의 마스크 IoU 를 입력 해상도로 잰다 (`scripts/defect_val.py`). ultralytics 원본(`proto`, 1/4 해상도)은 긴 변 11px 인 spot 이 3px 로 줄어 맞게 찾아도 틀린 것으로 센다 — ring s1 last.pt 의 spot 마스크 AP50 0.381(proto) ↔ 0.881(native). 손실·가중치에는 영향이 없고 `results.csv` 의 (M) 지표와 best.pt 선택만 달라진다. 2026-12-29 이전 run 의 (M) 지표와 비교하지 않는다. `--resume` 은 그 run 의 `val_mask.txt` 방식을 따른다 |
 
 `--` 로 바꾸는 예:
 

@@ -193,7 +193,7 @@ def train_finished(run):
 
 
 CODE_FILES = [os.path.join(HERE, f) for f in ('train_defects.py', 'defect_train.sh', 'defect_eval.sh', 'eval_defects.py',
-                                              'defect_models.py', 'preprocess_torch.py', 'defect_losses.py', 'defect_distill.py',
+                                              'defect_models.py', 'preprocess_torch.py', 'defect_losses.py', 'defect_val.py', 'defect_distill.py',
                                               'defect_exp_queue.py')] + [LIM]
 
 
