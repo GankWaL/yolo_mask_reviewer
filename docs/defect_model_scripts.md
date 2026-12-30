@@ -20,10 +20,10 @@ cd ~/yolo_mask_reviewer
 conda activate yolo_mask_reviewer
 # 1) 학습 + 평가 (몇 시간 걸리므로 nohup)
 nohup scripts/defect_train.sh ~/jhw/data/SL_defects/dataset_ring_20261228/data.yaml my_model_20261228 --device 0 > /dev/null 2>&1 &
-tail -f ~/jhw/data/SL_defects/runs/my_model_20261112.log      # 진행 확인. "[defect_eval] 끝" 이 나오면 학습·평가 완료
+tail -f ~/jhw/data/SL_defects/runs/my_model_20261228.log      # 진행 확인. "[defect_eval] 끝" 이 나오면 학습·평가 완료
 # 2) 학습·평가가 끝난 뒤, 기존 1순위 모델(A)과 비교
-python scripts/compare_defect_models.py "A=p23_20261108" "새 모델=my_model_20261112" \
-    --out ~/jhw/data/SL_defects/docs/defect_model_comparison_my_model_20261112.md
+python scripts/compare_defect_models.py "A=p23_20261108" "새 모델=my_model_20261228" \
+    --out ~/jhw/data/SL_defects/docs/defect_model_comparison_my_model_20261228.md
 ```
 
 nohup 으로 띄웠는데 로그 파일이 생기지 않으면 옵션·test 이름·데이터 경로 오류다 (로그를 만들기 전에 멈춤). 같은 명령을 nohup 없이 돌려 메시지를 본다.
@@ -455,7 +455,7 @@ python scripts/defect_exp_queue.py --stop   --state STATE.json      # 지금 멈
 - 상태 값: 대기 / 학습 / 평가 / 완료 / 실패 / 중단 / 건너뜀(평가만 목록의 가중치가 아직 없음 — 다시 띄우면 다시 본다).
 
 **큐가 도는 동안 `scripts/` 의 학습·평가 스크립트와 `lim.sh` 를 고치지 않는다.** bash 는 실행 중에 파일을 읽고, 파이썬은 작업마다 새로 읽기 때문이다.
-실행기는 작업을 가져갈 때마다 `train_defects.py`·`defect_train.sh`·`defect_eval.sh`·`eval_defects.py`·`defect_models.py`·`preprocess_torch.py`·`defect_losses.py`·`defect_distill.py`·`defect_exp_queue.py`·`lim.sh` 의 md5 를 시작 때와 비교해,
+실행기는 작업을 가져갈 때마다 `train_defects.py`·`defect_train.sh`·`defect_eval.sh`·`eval_defects.py`·`defect_models.py`·`preprocess_torch.py`·`defect_losses.py`·`defect_val.py`·`defect_balance.py`·`defect_distill.py`·`defect_exp_queue.py`·`lim.sh` 의 md5 를 시작 때와 비교해,
 바뀌었으면 새 작업을 받지 않고 지금 작업만 끝낸 뒤 멈춘다 (`--status` 에 표시). 고쳐야 하면 `--drain` 으로 지금 작업을 끝낸 뒤 고치고 다시 띄운다.
 
 띄우기 (진행 로그는 `queue.out`, 작업 로그는 `RUNS/<name>.log`):
