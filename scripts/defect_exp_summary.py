@@ -14,6 +14,8 @@
   --baseline 이름          부트스트랩 Δ 와 운영점 (b) 의 기준 (--config 나 --ref 이름).
   --match-miss-to TAG      운영점 (b) 의 목표 미검 건수를 이 TAG 의 conf C 미검 건수로 (기본: baseline 의 conf C 미검 건수, seed 평균).
   --over X [test=X …]      운영점 (a) 의 과검 상한 (기본 0.05). test=X 로 test 별 값.
+  ④ AP50 은 종류 무관을 먼저, 클래스별 값에 정답 수를 붙인다. 결함 프레임 20개 미만인 클래스는 ⚠ (우열 판단에 쓰지 않음),
+                           4범주 단순 평균은 맨 끝에 참고로만 둔다 (2026-12-29).
   --agnostic-tests         클래스별 표를 생략할 test. 정답 클래스가 defect 하나인 1클래스 test(옛 고정식 사람 라벨 등)는 주지 않아도
                            자동으로 생략한다 (그런 test 의 클래스 일치 값 = 모델 0번 클래스만 본 값이라 뜻이 없음).
 
@@ -34,6 +36,8 @@ import numpy as np
 
 TEST_NAMES = {'newtest': 'lab test (newtest)', 'oldtest': '저번 test', 'val': 'val', 'fieldtest': '현장 test (fieldtest)'}
 CLASSES = ['spot', 'waterstain', 'scratch', 'streak']
+# 표본이 적은 클래스 표시: 결함 프레임이 이보다 적으면 AP 가 결함 몇 개에 좌우돼 모델 우열을 가리지 못한다
+MIN_FRAMES = 20
 
 
 def read_rows(path, tag):
@@ -297,9 +301,18 @@ def main():
         L += table(['구성'] + hdr, [[g] + [cell([x.recall(c) for x in T[g]]) for c in cols] for g in gnames]) + ['']
 
         L += ['### ④ AP50', '']
-        hdr = ([] if agn else ['4범주 ALL', *CLASSES]) + ['불량 유무']
-        L += table(['구성'] + hdr, [[g] + ([] if agn else [cell([x.ap('ALL') for x in T[g]])] + [cell([x.ap(c) for x in T[g]]) for c in CLASSES])
-                                     + [cell([x.ap(None, agn=True) for x in T[g]])] for g in gnames]) + ['']
+        hdr = ['종류 무관']
+        if not agn:
+            ins = next((x.ins for x in all_tags if x.ins is not None), None)
+            for c in CLASSES:
+                rs = [r for r in ins or [] if r['cls'] == c]
+                nf = len({r['frame'] for r in rs})
+                hdr.append(c if ins is None else f'{c} ({len(rs)}개·{nf}프레임)' + (' ⚠' if nf < MIN_FRAMES else ''))
+            hdr.append('(참고) 단순 평균')
+        L += table(['구성'] + hdr, [[g, cell([x.ap(None, agn=True) for x in T[g]])]
+                                     + ([] if agn else [cell([x.ap(c) for x in T[g]]) for c in CLASSES + ['ALL']]) for g in gnames])
+        L += ([] if agn else ['', f'- ⚠ = 결함 프레임 {MIN_FRAMES}개 미만이라 결함 몇 개에 값이 흔들린다 (우열 판단에 쓰지 않음). '
+                                  '단순 평균은 이런 클래스도 같은 비중으로 센다.']) + ['']
 
         L += [f'### ⑤ not_defect 로 흡수 (conf {a.conf})', '']
         nds = {g: [x.nd() for x in T[g]] for g in gnames}

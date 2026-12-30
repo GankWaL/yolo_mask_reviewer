@@ -8,10 +8,10 @@
 한 CSV 에 모델이 여럿이면(예전 base_20261108) `:model` 로 고른다. 첫 모델을 기준(보통 현재 1순위)으로 두는 것을 권한다.
 
 만드는 것 (모두 test 별):
-  §1 conf C 요약        불량 유무 프레임 미검/과검, 4범주 ALL AP50/F1, 불량 유무 AP50
+  §1 conf C 요약        불량 유무 프레임 미검/과검, 종류 무관 AP50/F1 — 모델 비교의 기준 (4범주 단순 평균은 쓰지 않는다)
   §2 같은 과검에서 미검  conf 스윕을 과검 기준으로 선형 보간한 프레임·패치 미검 (--over). 스윕 범위 밖이면 끝값에 † 표시
   §3 conf 스윕           불량 유무 프레임 미검 / 과검 (--sweep)
-  §4 종류별 AP50 / F1    4범주
+  §4 종류별 AP50 / F1    클래스별. 결함 프레임이 20개 미만인 클래스는 ⚠ (우열 판단에 쓰지 않음), 단순 평균은 맨 끝에 참고로만
   §5 종류별 프레임       미검(클래스 일치) · 미검(검출 클래스 무관) · 과검 · 혼동 (conf C)
   그림 2장 (미검-과검 곡선, conf C 막대) — PNG 는 --fig-dir 에 저장하고 md 안에는 base64 로 넣는다.
 결론·해석은 표를 보고 사람이 md 위쪽에 적는다.
@@ -30,6 +30,8 @@ import sys
 import numpy as np
 
 TEST_NAMES = {'newtest': '새 기준 test', 'oldtest': '저번 test', 'val': 'val', 'fieldtest': '현장 test'}
+# 표본이 적은 클래스 표시: 결함 프레임이 이보다 적으면 AP 가 결함 몇 개에 좌우돼 모델 우열을 가리지 못한다
+MIN_FRAMES = 20
 COLORS = ['#2878d0', '#7b52ae', '#ea6a35', '#2a9d6f', '#c9a227', '#d0457a', '#5b6b7a']
 
 
@@ -300,12 +302,13 @@ def main():
     cols = [names]
     hdr = ['모델']
     for t in tests:
-        hdr += [f'불량 프레임 미검 / 과검 ({tname(t)})', f'4범주 ALL AP50 / F1 ({tname(t)})', f'불량 유무 AP50 ({tname(t)})']
+        hdr += [f'불량 프레임 미검 / 과검 ({tname(t)})', f'종류 무관 AP50 / F1 ({tname(t)})']
         cols.append(pair_column([m.rate(t, 'rates_agn', 'frame', 'ALL', C, 'miss') for m in models],
                                 [m.rate(t, 'rates_agn', 'frame', 'ALL', C, 'over') for m in models], True, True))
-        cols.append(pair_column([m.ev(t, 'ALL', 'AP50') for m in models], [m.ev(t, 'ALL', 'F1') for m in models], False, False))
-        cols.append(column([m.ev(t, 'ALL', 'AP50', agn=True) for m in models], False))
+        cols.append(pair_column([m.ev(t, 'ALL', 'AP50', agn=True) for m in models],
+                                [m.ev(t, 'ALL', 'F1', agn=True) for m in models], False, False))
     L.append(table(hdr, transpose(cols)) + '\n')
+    L.append('- 모델 우열은 이 표와 §4 의 클래스별 값으로 본다. 4범주 단순 평균은 몇 개 없는 클래스가 같은 비중을 가져 기준으로 쓰지 않는다.\n')
 
     # §2
     L.append('## 2. 같은 과검에서 미검 (불량 유무)\n')
@@ -338,9 +341,17 @@ def main():
         if not cls:
             continue
         n_row = ['인스턴스 수'] + [next((str(m.d[t]['eval'][c]['n_gt']) for m in models if c in m.d[t]['eval']), '-') for c in cls + ['ALL']]
-        cols = [names] + [pair_column([m.ev(t, c, 'AP50') for m in models], [m.ev(t, c, 'F1') for m in models], False, False)
-                          for c in cls + ['ALL']]
-        L.append(f'**{tname(t)}**\n\n' + table(['모델'] + cls + ['ALL'], [n_row] + transpose(cols)) + '\n')
+        nf = {c: next((int(r['n_pos']) for m in models for k, r in m.d[t]['rates'].items() if k[0] == 'frame' and k[1] == c), None)
+              for c in cls}
+        f_row = ['결함 프레임 수'] + ['-' if nf[c] is None else str(nf[c]) for c in cls] + ['']
+        low = {c for c in cls if nf[c] is not None and nf[c] < MIN_FRAMES}
+        cols = [names]
+        for c in cls + ['ALL']:
+            p = [m.ev(t, c, 'AP50') for m in models], [m.ev(t, c, 'F1') for m in models]
+            cols.append([f'{f3(x)} / {f3(y)}' for x, y in zip(*p)] if c in low or c == 'ALL' else pair_column(*p, False, False))
+        L.append(f'**{tname(t)}**\n\n' + table(['모델'] + [c + (' ⚠' if c in low else '') for c in cls] + ['(참고) 단순 평균'],
+                                              [n_row, f_row] + transpose(cols)) + '\n')
+    L.append(f'- ⚠ = 결함 프레임 {MIN_FRAMES}개 미만. 결함 몇 개에 값이 크게 흔들려 우열 판단에 쓰지 않는다 (굵은 글씨도 없음).\n')
 
     # §5
     L.append(f'## 5. 종류별 프레임 (conf {C})\n')
