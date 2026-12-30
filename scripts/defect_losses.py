@@ -18,6 +18,10 @@ cls(신뢰도) 손실 변형 (2026-11-12, `cls_loss`): yolo26 은 objectness 가
   - 'ce'   : 로짓 0 인 배경 클래스를 덧붙인 softmax CE. −Σ_c t_c·log p_c − (1 − Σt)·log p_bg, p = softmax([z_1..z_nc, 0]).
              클래스가 1개면 BCE 와 정확히 같다. 추론은 그대로 채널별 sigmoid(z_c) 이고 순위는 같은 로짓을 따른다 (softmax 확률보다 값이 약간 크다).
              배경 항은 채널 수로 나눠 각 채널에 나눠 담는다 (원본처럼 (bs, anchors, nc) 모양을 지켜 class_weights 를 그대로 곱하기 위해).
+
+결함(인스턴스) 단위 클래스 가중 (2026-12-29, `set_instance_weights`): 클래스 c 정답에 배정된 앵커의 손실(cls 한 줄·box·l1·마스크 BCE·Dice)에 w_c 를 곱하고
+배경 앵커는 1 로 둔다. ultralytics cls_pw 는 cls 손실의 클래스 열 전체에 곱해 "결함이다" 와 "배경이다" 항이 같은 비율로 커지고 box·마스크에는 안 걸린다.
+semantic 보조 손실에는 걸지 않는다. 가중은 학습 시작 때 정하고(콜백) 매 배치 클래스 속성에서 읽는다.
 """
 import torch
 import torch.nn as nn
@@ -53,12 +57,28 @@ class SoftmaxBgCELoss(nn.Module):
 CLS_LOSSES = ('bce', 'focal', 'ce')
 
 
+def auto_class_weights(counts, power=0.5):
+    """역빈도^power 를 인스턴스 가중 평균 Σ n_c·w_c / Σ n_c = 1 로 맞춘 가중 (전체 손실 크기는 그대로 두고 클래스 사이 몫만 바꾼다). 정답이 없는 클래스는 1."""
+    n = torch.as_tensor(counts, dtype=torch.float)
+    w = torch.where(n > 0, n.clamp(min=1) ** -float(power), torch.zeros_like(n))
+    w = w * n.sum() / (n * w).sum().clamp(min=1e-9)
+    return torch.where(n > 0, w, torch.ones_like(w))
+
+
+def _anchor_weights(target_scores, w):
+    """(…, nc) 정답 점수 → 앵커별 가중 (…,): 배정된 클래스의 w_c, 배경은 1."""
+    t = target_scores.float()
+    s = t.sum(-1)
+    return torch.where(s > 0, (t * w.to(t.device)).sum(-1) / s.clamp(min=1e-9), torch.ones_like(s))
+
+
 class DiceSegLoss(v8SegmentationLoss):
     """v8SegmentationLoss + 인스턴스 Dice (+ cls 손실 교체). 설정은 클래스 속성 (install_dice_seg_loss 가 설정)."""
     dice_weight = 1.0
     smooth = 1.0
     cls_loss = 'bce'
     focal_gamma = 1.5
+    inst_weights = None      # (nc,) 텐서 또는 None
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -66,11 +86,39 @@ class DiceSegLoss(v8SegmentationLoss):
             self.bce = SoftFocalLoss(self.focal_gamma)
         elif self.cls_loss == 'ce':
             self.bce = SoftmaxBgCELoss()
+        # 원본 get_assigned_targets_and_loss 를 복사하지 않고 그 안에서 부르는 두 손실만 감싼다
+        self._mask_w = None
+        bce, box = self.bce, self.bbox_loss
+
+        def weighted_bce(logits, target):
+            loss = bce(logits, target)
+            w = self.inst_weights
+            return loss if w is None else loss * _anchor_weights(target, w).unsqueeze(-1).to(loss.dtype)
+
+        def weighted_box(pred_dist, pred_bboxes, anchors, target_bboxes, target_scores, *rest):
+            w = self.inst_weights
+            self._anchor_w = None if w is None else _anchor_weights(target_scores, w)
+            if w is not None:                                                     # 박스 손실의 앵커 가중이 target_scores 합이다
+                target_scores = target_scores * self._anchor_w.unsqueeze(-1).to(target_scores.dtype)
+            return box(pred_dist, pred_bboxes, anchors, target_bboxes, target_scores, *rest)
+
+        self.bce, self.bbox_loss = weighted_bce, weighted_box
+
+    def calculate_segmentation_loss(self, fg_mask, *args, **kwargs):
+        # 원본은 양성 앵커가 있는 이미지마다 single_mask_loss 를 순서대로 부른다 → 그 순서로 가중을 넘긴다
+        w = getattr(self, '_anchor_w', None)
+        self._mask_w = None if w is None else iter([w[i][m] for i, m in enumerate(fg_mask) if m.any()])
+        try:
+            return super().calculate_segmentation_loss(fg_mask, *args, **kwargs)
+        finally:
+            self._mask_w = None
 
     def single_mask_loss(self, gt_mask, pred, proto, xyxy, area):
         pred_mask = torch.einsum("in,nhw->ihw", pred, proto)                      # (n, H, W) 로짓
         bce = F.binary_cross_entropy_with_logits(pred_mask, gt_mask, reduction="none")
-        loss = (crop_mask(bce, xyxy).mean(dim=(1, 2)) / area).sum()               # 원본 항
+        mw = getattr(self, '_mask_w', None)
+        w = 1.0 if mw is None else next(mw)                                       # 인스턴스(앵커)별 클래스 가중
+        loss = (crop_mask(bce, xyxy).mean(dim=(1, 2)) / area * w).sum()           # 원본 항
         if self.dice_weight > 0:
             box = crop_mask(torch.ones_like(gt_mask), xyxy)                        # crop_mask 는 제자리 연산이라 sigmoid 출력에 직접 쓰지 않는다
             p = pred_mask.sigmoid() * box
@@ -78,7 +126,7 @@ class DiceSegLoss(v8SegmentationLoss):
             inter = (p * g).sum(dim=(1, 2))
             denom = p.sum(dim=(1, 2)) + g.sum(dim=(1, 2))
             dice = 1.0 - (2.0 * inter + self.smooth) / (denom + self.smooth)
-            loss = loss + self.dice_weight * dice.sum()
+            loss = loss + self.dice_weight * (dice * w).sum()
         return loss
 
 
@@ -98,6 +146,11 @@ def install_dice_seg_loss(dice_weight=1.0, smooth=1.0, cls_loss='bce', focal_gam
     DiceSegLoss.focal_gamma = float(focal_gamma)
     SegmentationModel.init_criterion = _init_criterion
     return DiceSegLoss
+
+
+def set_instance_weights(weights):
+    """결함 단위 클래스 가중 (nc 개 값, None 이면 끔). install_dice_seg_loss 뒤, 학습 중 아무 때나 부를 수 있다."""
+    DiceSegLoss.inst_weights = None if weights is None else torch.as_tensor(weights, dtype=torch.float)
 
 
 if __name__ == '__main__':
@@ -137,4 +190,12 @@ if __name__ == '__main__':
     SoftmaxBgCELoss()(zg, tg).sum().backward()
     assert zg.grad[0, 0, 1] < 0 and (zg.grad[0, 0, [0, 2, 3]] > 0).all() and (zg.grad[0, 1] > 0).all()
     print('cls 손실 검사 ok')
+    # 결함 단위 가중: 인스턴스 가중 평균 1, 배경 앵커는 1
+    n_c = [13852, 7484, 3122, 1788, 7275]
+    wa = auto_class_weights(n_c)
+    assert abs(float((wa * torch.tensor(n_c, dtype=torch.float)).sum()) / sum(n_c) - 1) < 1e-5 and wa[3] > wa[2] > wa[1] > wa[0]
+    assert auto_class_weights([5, 0, 5])[1] == 1
+    ta = torch.zeros(3, 5); ta[0, 3] = 0.4; ta[1, 0] = 0.9
+    assert torch.allclose(_anchor_weights(ta, wa), torch.stack([wa[3], wa[0], torch.tensor(1.0)]))
+    print('결함 단위 가중 (auto):', [round(float(x), 2) for x in wa])
     print('ok')

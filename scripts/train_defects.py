@@ -17,6 +17,8 @@ zn = z 정규화만(ZNormalize). 층 yaml·이식 가중치는 RUNS/<name>/yolo2
 교사 점수 가중 L2), `timm:<모델>`(예: timm:convnext_tiny.dinov3_lvd1689m)이면 파운데이션 교사 특징 증류(scripts/defect_distill.py, 코사인).
 `--dis W` 증류 손실 가중 (기본: YOLO 교사 6 = ultralytics 기본값, timm 교사 2). 학생 구조·저장 가중치는 그대로다.
 2026-12-29: 학습 중 val 의 마스크 채점을 입력 해상도로 (`--val-mask native`, 기본; scripts/defect_val.py). 예전 방식(1/4 해상도)은 `--val-mask proto`.
+--class-weights: 결함 단위 클래스 가중 (scripts/defect_losses.py) — 드문 클래스 결함의 cls·box·마스크 손실을 모두 키우고 배경 항은 그대로 둔다.
+`auto`(역빈도 제곱근) / `auto:P`(역빈도^P) / `streak=2,scratch=1.5`(안 적은 클래스는 1). 켜면 cls_pw 는 0 으로 끈다 (이중 가중 방지).
 작은 spot 이 1/4 해상도에서 뭉개져 (M) 지표와 best.pt 선택이 왜곡됐다. 옛 run 의 (M) 지표와는 비교하지 않는다.
 """
 import argparse
@@ -49,6 +51,8 @@ def main():
                     help='cls(신뢰도) 손실: bce(원본) / focal(BCE×|t−σ|^γ) / ce(배경 클래스를 덧붙인 softmax CE)')
     ap.add_argument('--focal-gamma', type=float, default=1.5, help='--cls-loss focal 의 γ')
     ap.add_argument('--cls-pw', type=float, default=0.0, help='cls BCE 클래스 가중 지수 (ultralytics cls_pw; 0 = 없음, 0.5 = 역빈도 제곱근)')
+    ap.add_argument('--class-weights', default=None,
+                    help='결함 단위 클래스 손실 가중 (cls·box·마스크): auto / auto:P / 이름=값,… — 켜면 --cls-pw 는 0 으로 (기본 끔)')
     ap.add_argument('--mask-ratio', type=int, default=4, help='GT 마스크 축소 비율 (ultralytics mask_ratio; 2 면 896 입력에서 448² 마스크)')
     ap.add_argument('--fraction', type=float, default=1.0, help='학습 데이터 비율 (연기 테스트용)')
     ap.add_argument('--seed', type=int, default=0, help='ultralytics train seed')
@@ -62,6 +66,24 @@ def main():
         ap.error('--pre-layer·--pre-out 은 --pre 와 함께 쓴다')
     if a.pre_out and a.pre_out not in (('z3',) if a.pre_layer == 'zn' else ('bgr', 'gray', 'rgb')):
         ap.error(f'--pre-out {a.pre_out}: zn 은 z3 만, fn·fn2 는 bgr·gray·rgb')
+    cw = None
+    if a.class_weights:
+        import yaml as _y
+        nm = _y.safe_load(open(a.data))['names']
+        nm = list(nm.values()) if isinstance(nm, dict) else list(nm)
+        try:
+            if a.class_weights.split(':')[0] == 'auto':
+                cw = float(a.class_weights.partition(':')[2] or 0.5)
+            else:
+                kv = {k.strip(): float(v) for k, v in (x.split('=') for x in a.class_weights.split(','))}
+                if set(kv) - set(nm) or min(kv.values()) <= 0:
+                    raise ValueError
+                cw = [kv.get(n, 1.0) for n in nm]
+        except ValueError:
+            ap.error(f'--class-weights {a.class_weights}: auto, auto:P, 또는 이름=양수,… (이름은 {nm})')
+        if a.cls_pw:
+            print(f'--class-weights 를 켜서 cls_pw {a.cls_pw} 는 0 으로 끈다')
+            a.cls_pw = 0.0
 
     from ultralytics import YOLO
     if a.pre:
@@ -81,7 +103,7 @@ def main():
         make_yolo_with_preprocess(pre_yaml, size=a.pre_size, nc=nc, pre_out=a.pre_out or out_default, pretrained=a.base, save_pt=pre_pt,
                                   layer=layer)
         a.base = pre_pt
-    if a.dice > 0 or a.cls_loss != 'bce':
+    if a.dice > 0 or a.cls_loss != 'bce' or cw is not None:
         import sys
         sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
         from defect_losses import install_dice_seg_loss
@@ -117,6 +139,13 @@ def main():
 
     model = YOLO(os.path.join(a.runs, a.name, 'weights', 'last.pt') if a.resume else a.base)
     model.add_callback('on_pretrain_routine_end', write_mark)
+    if cw is not None:
+        def set_weights(trainer):
+            from defect_losses import auto_class_weights, set_instance_weights
+            w = auto_class_weights(trainer.get_class_counts(), cw) if isinstance(cw, float) else cw
+            set_instance_weights(w)
+            print('class weights (결함 단위):', {n: round(float(x), 3) for n, x in zip(nm, w)})
+        model.add_callback('on_train_start', set_weights)
     if a.resume:
         model.train(resume=True)
         return
