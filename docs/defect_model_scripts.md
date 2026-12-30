@@ -19,7 +19,7 @@
 cd ~/yolo_mask_reviewer
 conda activate yolo_mask_reviewer
 # 1) 학습 + 평가 (몇 시간 걸리므로 nohup)
-nohup scripts/defect_train.sh ~/jhw/data/SL_defects/p23_tile640_20261108/data.yaml my_model_20261112 --device 0 > /dev/null 2>&1 &
+nohup scripts/defect_train.sh ~/jhw/data/SL_defects/dataset_ring_20261228/data.yaml my_model_20261228 --device 0 > /dev/null 2>&1 &
 tail -f ~/jhw/data/SL_defects/runs/my_model_20261112.log      # 진행 확인. "[defect_eval] 끝" 이 나오면 학습·평가 완료
 # 2) 학습·평가가 끝난 뒤, 기존 1순위 모델(A)과 비교
 python scripts/compare_defect_models.py "A=p23_20261108" "새 모델=my_model_20261112" \
@@ -53,7 +53,7 @@ scripts/defect_train.sh DATA_YAML NAME [--device 0] [--imgsz 640] [--no-eval] [-
 
 | 인자·옵션 | 기본 | 뜻 |
 |---|---|---|
-| `DATA_YAML` | (필수) | ultralytics 데이터 yaml (예: `p23_tile640_20261108/data.yaml`) |
+| `DATA_YAML` | (필수) | ultralytics 데이터 yaml (예: `dataset_ring_20261228/data.yaml`) |
 | `NAME` | (필수) | run 이름. 결과 `RUNS/NAME/`, 로그 `RUNS/NAME.log`(이어 씀), 평가 TAG. **`RUNS/NAME` 폴더가 이미 있으면 시작하지 않는다** (`--resume` 일 때만 허용, 거부 메시지는 로그에도 남김) |
 | `--device` | `0` | 학습·평가 GPU 번호 하나 |
 | `--imgsz` | `640` | 학습·평가 입력 크기 |
@@ -168,10 +168,10 @@ test 셋:
 
 | 별칭 | 기본 경로 (`SLD` 아래) | 내용 |
 |---|---|---|
-| `newtest` | `p23_tile640_20261108/test` | 새 기준 test, 640 타일 5,499 / 프레임 823 |
+| `newtest` | `dataset_ring_20261228/tiles/test_lab` | lab 고정 test (12-28 고리 기준 라벨), 640 타일 5,499 / 프레임 823. 12-28 전 CSV 는 옛 `p23_tile640_20261108/test` 기준(라벨 다른 타일 20장) |
 | `oldtest` | `test_patch896_4cat_20261022` | 저번 test, 896 패치 11,772 / 프레임 1,740 |
-| `val` | `p23_tile640_20261108/val` | 학습 val. best epoch 를 고른 셋이라 참고만 |
-| `fieldtest` | `p23_fieldnd_tile640_5cls_20261210/field_op/test` | 현장 로봇 O·P test, 640 타일 1,615 / 프레임 197. 기본 `--tests` 에는 없다 |
+| `val` | `dataset_ring_20261228/tiles/val_field_op` | 학습 val (현장 로봇만). best epoch 를 고른 셋이라 참고만 |
+| `fieldtest` | `dataset_ring_20261228/tiles/test_field_op` | 현장 로봇 O·P test (12-28 고리 기준 라벨), 640 타일 1,615 / 프레임 197. 기본 `--tests` 에는 없다 |
 | `이름=경로` | 직접 지정 | 그 `이름` 으로 결과 파일이 저장된다 |
 
 - `SLD` 는 환경변수(기본 `~/jhw/data/SL_defects`)이고, 바꾸면 `RUNS` 기본값과 별칭 경로가 모두 그 아래로 바뀐다. 별칭마다 `NEWTEST`·`OLDTEST`·`VALTEST`·`FIELDTEST` 로 경로만 바꿀 수도 있지만,

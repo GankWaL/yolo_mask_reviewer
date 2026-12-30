@@ -6,10 +6,12 @@
 # WEIGHTS : .pt(ultralytics) / .onnx(현장 rov 후처리 재현) / unet:PATH / qtseg:PATH — eval_defects.py 와 같다.
 # --imgsz : 모델이 학습한 입력 크기 (yolo26s 640 Dice = 640, 현장 구조·옛 모델 = 448).
 # --tests : 아래 별칭 또는 이름=경로. 별칭은 환경변수로 바꿀 수 있다.
-#             newtest = $NEWTEST (p23_tile640_20261108/test, 새 기준 라벨, 640 타일)
+#             newtest = $NEWTEST (dataset_ring_20261228/tiles/test_lab, lab 고정 test, 12-28 고리 기준 라벨, 640 타일.
+#                       12-28 전 결과 CSV 는 옛 p23_tile640_20261108/test 기준 — 라벨이 다른 타일 20장)
 #             oldtest = $OLDTEST (test_patch896_4cat_20261022, 10-21 기준 라벨, 896 패치)
-#             val     = $VALTEST (p23_tile640_20261108/val, best epoch 를 고른 셋이라 참고만)
-#             fieldtest = $FIELDTEST (p23_fieldnd_tile640_5cls_20261210/field_op/test, 현장 로봇 O·P 창, 12-09 기준 라벨, 640 타일)
+#             val     = $VALTEST (dataset_ring_20261228/tiles/val_field_op, 학습 val = 현장 로봇. best epoch 를 고른 셋이라 참고만)
+#             fieldtest = $FIELDTEST (dataset_ring_20261228/tiles/test_field_op, 현장 로봇 O·P 창, 12-28 고리 기준 라벨, 640 타일)
+#             고정식 test 는 이름=경로로: fixedtest10=$SLD/dataset_ring_20261228/tiles/test_field_f (옛 fixedold 1클래스 평가셋은 tiles/test_fixedold10)
 # --ultralytics DIR : ultralytics 사본이 필요한 모델(SLF-YOLO 등)이면 그 사본 경로를 PYTHONPATH 앞에 붙인다.
 # --limit N : 앞 N 장만 (돌아가는지 확인용). 결과 이름은 TAG_limitN 이 되어 실제 결과를 덮어쓰지 않는다.
 # --dump    : ① 에 프레임·인스턴스 덤프를 붙인다 → frames_<t>_<TAG>.csv, insts_<t>_<TAG>.csv (형식은 eval_defects.py 설명).
@@ -40,10 +42,10 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 PY=${PY:-$HOME/anaconda3/envs/yolo_mask_reviewer/bin/python}
 SLD=${SLD:-$HOME/jhw/data/SL_defects}
 RUNS=${RUNS:-$SLD/runs}
-NEWTEST=${NEWTEST:-$SLD/p23_tile640_20261108/test}
+NEWTEST=${NEWTEST:-$SLD/dataset_ring_20261228/tiles/test_lab}
 OLDTEST=${OLDTEST:-$SLD/test_patch896_4cat_20261022}
-VALTEST=${VALTEST:-$SLD/p23_tile640_20261108/val}
-FIELDTEST=${FIELDTEST:-$SLD/p23_fieldnd_tile640_5cls_20261210/field_op/test}
+VALTEST=${VALTEST:-$SLD/dataset_ring_20261228/tiles/val_field_op}
+FIELDTEST=${FIELDTEST:-$SLD/dataset_ring_20261228/tiles/test_field_op}
 export CUDA_DEVICE_ORDER=PCI_BUS_ID
 [ -n "$ULT" ] && export PYTHONPATH=$(readlink -f "$ULT")${PYTHONPATH:+:$PYTHONPATH}
 case $W in unet:*|qtseg:*) ;; *) [ -f "$W" ] || { echo "가중치 없음: $W"; exit 1; } ;; esac
